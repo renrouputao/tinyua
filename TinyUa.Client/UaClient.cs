@@ -408,6 +408,14 @@ namespace TinyUa.Client
             _keepAliveManager = null;
         }
 
+        /// <summary>
+        /// Renews the secure channel token immediately, independent of the keep-alive schedule.
+        /// Exists so renewal-under-load can be stress-tested without waiting for a server-revised
+        /// lifetime (benchmarks only; production renewal is driven by <see cref="KeepAliveManager"/>).
+        /// </summary>
+        internal Task RenewChannelNowAsync(CancellationToken cancellationToken = default)
+            => _client.RenewSecureChannelAsync(_options.ChannelLifetime, cancellationToken);
+
         private void StartKeepAlive()
         {
             StopAndDisposeKeepAlive();

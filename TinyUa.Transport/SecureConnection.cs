@@ -16,12 +16,21 @@ namespace TinyUa.Transport
         internal DateTime CreatedAt { get; set; }
         internal uint RevisedLifetime { get; set; }
 
+        /// <summary>
+        /// Local monotonic stamp of when this token was installed, from
+        /// <see cref="Environment.TickCount64"/>. Lifetime is judged against this rather than
+        /// <see cref="CreatedAt"/>: that one carries the peer's wall clock, which on embedded
+        /// servers is routinely unsynchronised, mis-zoned, or sent as zero.
+        /// </summary>
+        internal long InstalledTicks { get; set; }
+
         internal ChannelSecurityToken()
         {
             ChannelId = 0;
             TokenId = 0;
             CreatedAt = DateTime.MinValue;
             RevisedLifetime = 0;
+            InstalledTicks = 0;
         }
     }
 
@@ -91,6 +100,7 @@ namespace TinyUa.Transport
                     SecurityToken.ChannelId = token.ChannelId;
                     SecurityToken.TokenId = token.TokenId;
                     SecurityToken.CreatedAt = token.CreatedAt;
+                    SecurityToken.InstalledTicks = Environment.TickCount64;
                     SecurityToken.RevisedLifetime = token.RevisedLifetime;
 
                     LocalNonce = clientNonce;
@@ -115,6 +125,7 @@ namespace TinyUa.Transport
                     NextSecurityToken.ChannelId = token.ChannelId;
                     NextSecurityToken.TokenId = token.TokenId;
                     NextSecurityToken.CreatedAt = token.CreatedAt;
+                    NextSecurityToken.InstalledTicks = Environment.TickCount64;
                     NextSecurityToken.RevisedLifetime = token.RevisedLifetime;
 
                     LocalNonce = clientNonce;
@@ -154,6 +165,7 @@ namespace TinyUa.Transport
                 SecurityToken.ChannelId = server.GetNewChannelId();
                 SecurityToken.RevisedLifetime = parameters.RequestedLifetime;
                 SecurityToken.CreatedAt = DateTime.UtcNow;
+                SecurityToken.InstalledTicks = Environment.TickCount64;
 
                 response.SecurityToken = SecurityToken;
 
@@ -166,6 +178,7 @@ namespace TinyUa.Transport
                 NextSecurityToken.TokenId = SecurityToken.TokenId + 1;
                 NextSecurityToken.RevisedLifetime = parameters.RequestedLifetime;
                 NextSecurityToken.CreatedAt = DateTime.UtcNow;
+                NextSecurityToken.InstalledTicks = Environment.TickCount64;
 
                 response.SecurityToken = NextSecurityToken;
             }
@@ -178,27 +191,48 @@ namespace TinyUa.Transport
             _isOpen = false;
         }
 
+        /// <summary>
+        /// Stores a renewed token and switches sending to it in one step. The caller must hold
+        /// the transport send lock so no chunk is signed with a key that does not match its
+        /// header TokenId while the local symmetric key is replaced.
+        /// </summary>
+        internal void InstallRenewedToken(ChannelSecurityToken token, byte[]? clientNonce, byte[]? serverNonce)
+        {
+            lock (_tokenLock)
+            {
+                SetChannel(token, SecurityTokenRequestType.Renew, clientNonce, serverNonce);
+                RevolveTokens();
+            }
+        }
+
         internal void RevolveTokens()
         {
             lock (_tokenLock)
             {
+                // Idempotent: a second revolve without a pending token would otherwise copy the
+                // empty Next slot into Current and zero the channel/token ids.
+                if (NextSecurityToken.TokenId == 0) return;
+
                 PrevSecurityToken.ChannelId = SecurityToken.ChannelId;
                 PrevSecurityToken.TokenId = SecurityToken.TokenId;
                 PrevSecurityToken.CreatedAt = SecurityToken.CreatedAt;
+                PrevSecurityToken.InstalledTicks = SecurityToken.InstalledTicks;
                 PrevSecurityToken.RevisedLifetime = SecurityToken.RevisedLifetime;
 
                 SecurityToken.ChannelId = NextSecurityToken.ChannelId;
                 SecurityToken.TokenId = NextSecurityToken.TokenId;
                 SecurityToken.CreatedAt = NextSecurityToken.CreatedAt;
+                SecurityToken.InstalledTicks = NextSecurityToken.InstalledTicks;
                 SecurityToken.RevisedLifetime = NextSecurityToken.RevisedLifetime;
 
                 NextSecurityToken.ChannelId = 0;
                 NextSecurityToken.TokenId = 0;
                 NextSecurityToken.CreatedAt = DateTime.MinValue;
+                NextSecurityToken.InstalledTicks = 0;
                 NextSecurityToken.RevisedLifetime = 0;
-            }
 
-            SecurityPolicy.MakeLocalSymmetricKey(RemoteNonce, LocalNonce);
+                SecurityPolicy.MakeLocalSymmetricKey(RemoteNonce, LocalNonce);
+            }
         }
 
         internal byte[] MessageToBinary(byte[] message, byte[]? messageType = null, uint requestId = 0)
@@ -434,12 +468,14 @@ namespace TinyUa.Transport
         {
             if (header.TokenId != SecurityToken.TokenId)
             {
-                if (header.TokenId != NextSecurityToken.TokenId)
+                if (NextSecurityToken.TokenId == 0 || header.TokenId != NextSecurityToken.TokenId)
                 {
                     if (_allowPrevToken && header.TokenId == PrevSecurityToken.TokenId)
                     {
-                        var timeout = PrevSecurityToken.CreatedAt.AddMilliseconds(PrevSecurityToken.RevisedLifetime * 1.25);
-                        if (timeout < DateTime.UtcNow)
+                        // Local monotonic clock only: the peer's CreatedAt may be skewed by
+                        // tens of minutes on PLCs, which rejected legitimate old-token replies.
+                        var expiresAt = PrevSecurityToken.InstalledTicks + (long)(PrevSecurityToken.RevisedLifetime * 1.25);
+                        if (Environment.TickCount64 > expiresAt)
                         {
                             throw new UaException(0x80000000, $"Security token {header.TokenId} has timed out");
                         }
@@ -469,6 +505,7 @@ namespace TinyUa.Transport
             PrevSecurityToken.ChannelId = 0;
             PrevSecurityToken.TokenId = 0;
             PrevSecurityToken.CreatedAt = DateTime.MinValue;
+            PrevSecurityToken.InstalledTicks = 0;
             PrevSecurityToken.RevisedLifetime = 0;
         }
 

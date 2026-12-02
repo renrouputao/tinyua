@@ -421,11 +421,21 @@ namespace TinyUa.Client.Connection
 
             result.ResponseHeader.ServiceResult.Check();
 
-            _connection.SetChannel(result.Parameters.SecurityToken, parameters.RequestType, parameters.ClientNonce, result.Parameters.ServerNonce);
-
-            if (parameters.RequestType == SecurityTokenRequestType.Renew)
+            // Install the token under the send lock (taken only after the response arrived, so
+            // the round trip never blocks other requests). Every chunk is encoded under this lock,
+            // so no concurrent send can pair the old TokenId with the new key or race the revolve.
+            if (!await _sendLock.WaitAsync(_timeout > 0 ? _timeout : Timeout.Infinite, cancellationToken).ConfigureAwait(false))
+                throw new TimeoutException("Timed out waiting for send lock");
+            try
             {
-                _connection.RevolveTokens();
+                if (parameters.RequestType == SecurityTokenRequestType.Renew)
+                    _connection.InstallRenewedToken(result.Parameters.SecurityToken, parameters.ClientNonce, result.Parameters.ServerNonce);
+                else
+                    _connection.SetChannel(result.Parameters.SecurityToken, parameters.RequestType, parameters.ClientNonce, result.Parameters.ServerNonce);
+            }
+            finally
+            {
+                _sendLock.Release();
             }
 
             _revisedChannelLifetime = result.Parameters.SecurityToken.RevisedLifetime;
@@ -490,14 +500,6 @@ namespace TinyUa.Client.Connection
             {
                 if (_stream == null)
                     throw new InvalidOperationException("Socket is not connected");
-
-                if (!MessageType.Equals(messageType, MessageType.SecureOpen))
-                {
-                    if (_connection.NextSecurityToken.TokenId != 0)
-                    {
-                        _connection.RevolveTokens();
-                    }
-                }
 
                 if (debugEnabled)
                     _logger.LogDebug($"Connection state: ChannelId={_connection.SecurityToken.ChannelId}, TokenId={_connection.SecurityToken.TokenId}");
@@ -594,14 +596,6 @@ namespace TinyUa.Client.Connection
                 if (_stream == null)
                     throw new InvalidOperationException("Socket is not connected");
 
-                if (!MessageType.Equals(messageType, MessageType.SecureOpen))
-                {
-                    if (_connection.NextSecurityToken.TokenId != 0)
-                    {
-                        _connection.RevolveTokens();
-                    }
-                }
-
                 if (callback != null || onError != null)
                 {
                     _responseHandlers[requestId] = callback ?? (_ => Task.CompletedTask);
@@ -687,11 +681,6 @@ namespace TinyUa.Client.Connection
                 throw new TimeoutException("Timed out waiting for send lock");
             try
             {
-                if (!MessageType.Equals(messageType, MessageType.SecureOpen))
-                {
-                    if (_connection.NextSecurityToken.TokenId != 0)
-                        _connection.RevolveTokens();
-                }
                 _callbacks[requestId] = tcs;
 
                 await WriteMessageAsync(new ArraySegment<byte>(encodedBody), messageType, (uint)requestId)

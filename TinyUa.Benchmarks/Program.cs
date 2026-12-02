@@ -53,6 +53,9 @@ class Program
             case "memory":
                 await MemoryKepwareBenchmark.RunAsync(args.Length > 1 ? args[1] : DefaultUrl);
                 return;
+            case "renewstress":
+                await RenewStressBenchmark.RunAsync(args.Skip(1).ToArray());
+                return;
             case "substress":
                 await SubscriptionStressBenchmark.RunAsync(args.Length > 1 ? args[1] : DefaultUrl);
                 return;
@@ -74,6 +77,7 @@ class Program
            || s.Equals("none", StringComparison.OrdinalIgnoreCase)
            || s.Equals("memory", StringComparison.OrdinalIgnoreCase)
            || s.Equals("substress", StringComparison.OrdinalIgnoreCase)
+           || s.Equals("renewstress", StringComparison.OrdinalIgnoreCase)
            || s.Equals("basic", StringComparison.OrdinalIgnoreCase);
 
     // ═══════════════════════════════════════════════════════════════════════
