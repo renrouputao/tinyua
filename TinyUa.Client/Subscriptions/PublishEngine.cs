@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using TinyUa.Core.Binary;
 using TinyUa.Core.Logging;
+using TinyUa.Core.Types;
 using TinyUa.Client.Services;
 
 namespace TinyUa.Client.Subscriptions
@@ -24,14 +25,15 @@ namespace TinyUa.Client.Subscriptions
         private readonly HashSet<Subscription> _attached = new();
         private int _inFlight;
         private int _maxInFlight = 1;
+        private int _serverLimit = int.MaxValue;
+        private NodeId? _sessionId;
+        private bool _waitingForResponse;
         private volatile bool _running;
         private int _epoch;
         private Timer? _fallbackTimer;
 
         /// <summary>
-        /// Per-Publish response timeout. A legitimate server always responds within
-        /// RevisedPublishingInterval × RevisedMaxKeepAliveCount (typically ~10s); 2 minutes gives
-        /// ample margin for slow servers while bounding recovery from a silently-dropped response.
+        /// Minimum per-Publish timeout. Allow a full window of idle keep-alives plus margin.
         /// Without this, a dropped Publish pins an in-flight slot forever (the 30s fallback timer
         /// only tops up when _inFlight &lt; _maxInFlight, so it cannot recover a leaked slot).
         /// </summary>
@@ -50,12 +52,18 @@ namespace TinyUa.Client.Subscriptions
         {
             lock (_lock)
             {
-                if (subscription.IsSubscriptionDisposed || !subscription.IsPublishing) return;
+                if (!subscription.CanReuse || !subscription.IsPublishing) return;
                 _attached.Add(subscription);
                 if (maxPublishRequests > 0)
                     _maxInFlight = Math.Max(_maxInFlight, maxPublishRequests);
                 if (!_running)
                 {
+                    _waitingForResponse = false;
+                    if (!ReferenceEquals(_sessionId, _router.SessionId))
+                    {
+                        _sessionId = _router.SessionId;
+                        _serverLimit = int.MaxValue;
+                    }
                     _running = true;
                     // Safety net: if a response is lost without either completion callback firing
                     // (which the callback contract should prevent), the periodic top-up restores
@@ -98,7 +106,8 @@ namespace TinyUa.Client.Subscriptions
             lock (_lock)
             {
                 int epoch = _epoch;
-                for (int fired = 0; _running && fired < _maxInFlight && _inFlight < _maxInFlight; fired++)
+                int limit = Math.Min(_serverLimit, _maxInFlight);
+                for (int fired = 0; _running && !_waitingForResponse && fired < limit && _inFlight < limit; fired++)
                 {
                     _inFlight++;
                     SendOnePublishAsync(epoch).Forget(_logger, "PublishEngine.SendOnePublish");
@@ -175,9 +184,17 @@ namespace TinyUa.Client.Subscriptions
         private TimeSpan GetResponseTimeout()
         {
             lock (_lock)
-                return TimeSpan.FromMilliseconds(Math.Clamp(_attached.Select(s => s.PublishingInterval * s.MaxKeepAliveCount * 2)
-                    .DefaultIfEmpty(0).Max(), PublishResponseTimeout.TotalMilliseconds, uint.MaxValue - 1));
+            {
+                double keepAlive = 0;
+                foreach (var sub in _attached)
+                    keepAlive = Math.Max(keepAlive, sub.PublishingInterval * sub.MaxKeepAliveCount);
+                return ResponseTimeout(keepAlive, Math.Min(_maxInFlight, _serverLimit));
+            }
         }
+
+        internal static TimeSpan ResponseTimeout(double keepAliveMs, int window)
+            => TimeSpan.FromMilliseconds(Math.Clamp(keepAliveMs * (window + 1d),
+                PublishResponseTimeout.TotalMilliseconds, uint.MaxValue - 1));
 
         private void FinishAcknowledgements(SubscriptionAcknowledgement[] sent, TinyUa.Core.Types.StatusCode[]? results, int epoch)
         {
@@ -197,11 +214,16 @@ namespace TinyUa.Client.Subscriptions
             {
                 var decoder = new BinaryDecoder(body);
                 var response = PublishResponse.Decode(decoder);
-                if (epoch != Volatile.Read(ref _epoch)) return;
+                response.ResponseHeader.ServiceResult.Check();
+                lock (_lock)
+                {
+                    if (epoch != _epoch) return;
+                    _waitingForResponse = false;
+                }
                 FinishAcknowledgements(acknowledgements, response.Parameters.Results, epoch);
 
                 var subscriptionId = response.Parameters.SubscriptionId;
-                if (_router.TryGet(subscriptionId, out var target) && target != null && !target.IsSubscriptionDisposed)
+                if (_router.TryGet(subscriptionId, out var target) && target != null && target.CanReuse)
                 {
                     await target.EnqueuePublishResponseAsync(response).ConfigureAwait(false);
                 }
@@ -210,10 +232,31 @@ namespace TinyUa.Client.Subscriptions
                     _logger.LogDebug($"PublishEngine: PublishResponse for unknown/disposed sub {subscriptionId}");
                 }
             }
+            catch (UaException ex) when (ex.StatusCode == 0x80780000) // BadTooManyPublishRequests
+            {
+                FinishAcknowledgements(acknowledgements, null, epoch);
+                bool lastRequest;
+                lock (_lock)
+                {
+                    if (epoch != _epoch) return;
+                    _serverLimit = Math.Max(1, Math.Min(_maxInFlight, _serverLimit) - 1);
+                    // Even Attach and the fallback timer must wait for a different response.
+                    _waitingForResponse = true;
+                    lastRequest = _inFlight == 1;
+                }
+                _logger.LogWarning(ex, "Publish window reduced to the server's capacity.");
+                if (lastRequest)
+                {
+                    // No outstanding request can wake the pump. Avoid a tight retry loop.
+                    await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                    lock (_lock) { if (epoch == _epoch) _waitingForResponse = false; }
+                }
+            }
             catch (Exception ex)
             {
                 FinishAcknowledgements(acknowledgements, null, epoch);
-                if (epoch == Volatile.Read(ref _epoch) && _running && UaClient.IsConnectionError(ex))
+                if (epoch == Volatile.Read(ref _epoch) && _running &&
+                    (UaClient.IsConnectionError(ex) || ex is UaException { StatusCode: 0x80790000 }))
                     _router.ReportConnectionFailure(ex);
                 // After Detach, in-flight publishes commonly complete with BadNoSubscription /
                 // BadSessionClosed service faults — expected teardown noise, not a warning.

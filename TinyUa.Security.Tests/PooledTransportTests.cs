@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using TinyUa.Core.Binary;
 using TinyUa.Core.Security;
 using TinyUa.Core.Types;
 using TinyUa.Transport;
@@ -7,6 +8,32 @@ namespace TinyUa.Security.Tests;
 
 public class PooledTransportTests
 {
+    [Fact]
+    public void MultiChunkSendBorrowsOnlyTheInputSliceAndReceiveOwnsFinalData()
+    {
+        var sender = new SecureConnection(new NoneSecurityPolicy());
+        sender.ApplyAcknowledge(new Acknowledge { ReceiveBufferSize = 8192 });
+        var receiver = new SecureConnection(new NoneSecurityPolicy());
+        byte[] source = new byte[40000];
+        new Random(42).NextBytes(source);
+        var body = new ArraySegment<byte>(source, 24, 35000);
+        var chunks = sender.CreateMessageChunks(body, MessageType.SecureMessage, 9);
+        Assert.True(chunks.Count > 1);
+        Message? result = null;
+        foreach (var chunk in chunks)
+        {
+            Assert.Same(source, chunk.Body.Array);
+            using var wire = chunk.ToBufferLease();
+            var decoder = new BinaryDecoder(wire.Array, 0, wire.Length);
+            var header = Header.Decode(decoder);
+            header.ChannelId = decoder.ReadUInt32();
+            result = (Message?)receiver.ReceiveFromHeaderAndBody(header, wire.Segment.Slice(12));
+            wire.Span.Clear();
+        }
+        Assert.Equal(9u, result!.RequestId);
+        Assert.Equal(body.ToArray(), result.Body);
+    }
+
     [Fact]
     public void UnsecuredChunk_LeaseOwnsWireBytesUntilDisposed()
     {

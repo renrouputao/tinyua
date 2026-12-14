@@ -12,15 +12,18 @@ namespace TinyUa.Client.Subscriptions
     internal class SubscriptionRouter
     {
         private readonly UaConnection _connection;
+        private readonly SemaphoreSlim _recoveryRequests;
         private readonly ConcurrentDictionary<uint, Subscription> _registry = new();
 
         /// <summary>The session-level publish pump shared by all subscriptions on this connection.</summary>
         internal PublishEngine Engine { get; }
         internal NodeId? SessionId => _connection.SessionId;
 
-        internal SubscriptionRouter(UaConnection connection, TinyUa.Core.Logging.ILogger? logger = null)
+        internal SubscriptionRouter(UaConnection connection, TinyUa.Core.Logging.ILogger? logger = null,
+            int maxRepublishConcurrency = 8)
         {
             _connection = connection ?? throw new ArgumentNullException(nameof(connection));
+            _recoveryRequests = new SemaphoreSlim(maxRepublishConcurrency, maxRepublishConcurrency);
             Engine = new PublishEngine(this, logger ?? TinyUa.Core.Logging.NullLogger.Instance);
         }
 
@@ -35,6 +38,24 @@ namespace TinyUa.Client.Subscriptions
             => _registry.TryGetValue(subscriptionId, out subscription);
 
         internal void ReportConnectionFailure(Exception exception) => _connection.ReportConnectionFailure(exception);
+
+        internal virtual async Task<NotificationMessage> RepublishAsync(uint id, uint sequence, CancellationToken ct)
+        {
+            await _recoveryRequests.WaitAsync(ct).ConfigureAwait(false);
+            try { return await _connection.RepublishAsync(id, sequence, ct).ConfigureAwait(false); }
+            finally { _recoveryRequests.Release(); }
+        }
+
+        internal virtual async Task<ReadResult[]> ReadCurrentValuesAsync(NodeId[] nodes, CancellationToken ct)
+        {
+            await _recoveryRequests.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return await _connection.ReadAsync(nodes, cancellationToken: ct).ConfigureAwait(false)
+                    ?? throw new UaConnectionException("No response to subscription refresh.");
+            }
+            finally { _recoveryRequests.Release(); }
+        }
 
         internal async Task<CreateSubscriptionResponse> CreateSubscriptionAsync(double publishingInterval = 1000.0,
             uint lifetimeCount = 3600, uint maxKeepAliveCount = 10, CancellationToken cancellationToken = default)

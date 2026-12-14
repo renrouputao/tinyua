@@ -13,6 +13,80 @@ namespace TinyUa.Security.Tests;
 public class AuditCodecRegressionTests
 {
     [Fact]
+    public void XmlElementVariantsAndNullElementsInteroperateWithOpcf()
+    {
+        var xml = new System.Xml.XmlDocument();
+        xml.LoadXml("<sample a='2'>数据</sample>");
+        using var reference = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
+        reference.WriteVariant(null, new Opc.Ua.Variant(xml.DocumentElement));
+        var wire = reference.CloseAndReturnBuffer();
+        var decoded = VariantCodec.Decode(new BinaryDecoder(wire));
+        Assert.Equal(VariantType.XmlElement, decoded.VariantType);
+        Assert.Equal(xml.OuterXml, Assert.IsType<System.Xml.XmlElement>(decoded.Value).OuterXml);
+        using var encoder = new BinaryEncoder();
+        VariantCodec.Encode(encoder, new Variant(xml.DocumentElement));
+        Assert.Equal(wire, encoder.ToByteArray());
+        encoder.Reset();
+        VariantCodec.Encode(encoder, new Variant(new[] { xml.DocumentElement, null }));
+        var array = Assert.IsType<System.Xml.XmlElement[]>(VariantCodec.Decode(new BinaryDecoder(encoder.ToByteArray())).Value);
+        Assert.Equal(xml.OuterXml, array[0].OuterXml);
+        Assert.Null(array[1]);
+        using var sdk = new Opc.Ua.BinaryDecoder(encoder.ToByteArray(), Opc.Ua.ServiceMessageContext.GlobalContext);
+        var referenceArray = Assert.IsType<System.Xml.XmlElement[]>(sdk.ReadVariant(null).Value);
+        Assert.Equal(xml.OuterXml, referenceArray[0].OuterXml);
+        Assert.Null(referenceArray[1]);
+    }
+
+    [Theory]
+    [InlineData(2, -1)]
+    [InlineData(-1, 1)]
+    [InlineData(2, 1)]
+    public void ReadResponseRespectsDiagnosticBitsAndConsumesTheEntireResponse(int locale, int text)
+    {
+        using var reference = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
+        reference.WriteNodeId(null, Opc.Ua.ObjectIds.ReadResponse_Encoding_DefaultBinary);
+        var response = new Opc.Ua.ReadResponse
+        {
+            ResponseHeader = new Opc.Ua.ResponseHeader
+            {
+                ServiceDiagnostics = new Opc.Ua.DiagnosticInfo { Locale = locale, LocalizedText = text },
+                AdditionalHeader = new Opc.Ua.ExtensionObject(new Opc.Ua.ExpandedNodeId(12345u, 2), new byte[] { 1, 2, 3 })
+            },
+            Results = new Opc.Ua.DataValueCollection { new Opc.Ua.DataValue(new Opc.Ua.Variant(42)) },
+            DiagnosticInfos = new Opc.Ua.DiagnosticInfoCollection { new Opc.Ua.DiagnosticInfo { AdditionalInfo = "test" } }
+        };
+        response.Encode(reference);
+        reference.WriteUInt32(null, 12345);
+        using var decoder = new BinaryDecoder(reference.CloseAndReturnBuffer());
+        var header = ReadResponse.Decode(decoder).ResponseHeader;
+        Assert.Equal(locale, header.ServiceDiagnostics!.Locale);
+        Assert.Equal(text, header.ServiceDiagnostics.LocalizedText);
+        Assert.Equal(new NodeId(12345u, 2), header.AdditionalHeader!.TypeId);
+        Assert.Equal(new byte[] { 1, 2, 3 }, header.AdditionalHeader.Body);
+        Assert.Equal(12345u, decoder.ReadUInt32());
+        Assert.False(decoder.HasMore);
+    }
+
+    [Theory]
+    [InlineData("i=1234")]
+    [InlineData("i=123456")]
+    [InlineData("s=counter")]
+    [InlineData("b=AQID")]
+    [InlineData("g=12345678-1234-1234-1234-123456789abc")]
+    public void ExpandedNodeIdWithUriZerosOnlyWireIndex(string identifier)
+    {
+        var original = NodeId.Parse($"ns=3;nsu=urn%3Aplant;{identifier}");
+        using var encoder = new BinaryEncoder();
+        NodeIdCodec.Encode(encoder, original);
+        using var decoder = new BinaryDecoder(encoder.ToByteArray());
+        var expanded = ExpandedNodeIdCodec.Decode(decoder);
+        Assert.Equal(0, expanded.NamespaceIndex);
+        Assert.Equal("urn:plant", expanded.NamespaceUri);
+        Assert.Equal(3, original.NamespaceIndex);
+        Assert.False(decoder.HasMore);
+    }
+
+    [Fact]
     public void ParallelWritesOfSharedDataValueAreByteIdentical()
     {
         var now = DateTime.UtcNow;

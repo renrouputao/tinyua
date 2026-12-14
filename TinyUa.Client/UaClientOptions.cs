@@ -69,7 +69,7 @@ namespace TinyUa.Client
         public bool WarmupOnConnect { get; set; } = true;
 
         /// <summary>Maximum incoming message body size in bytes advertised in Hello.
-        /// Zero advertises no limit; internal 64 MiB / 1024-chunk safety caps still apply.</summary>
+        /// Zero selects the 64 MiB maximum. Hello also advertises the 1024-chunk limit.</summary>
         public uint MaxMessageSize { get; set; } = 0;
 
         /// <summary>Error handling strategy for failed operations. Default <see cref="Client.ErrorMode.Throw"/>.</summary>
@@ -90,6 +90,21 @@ namespace TinyUa.Client
         /// requests on the server (bounded by the server's MaxPublishRequestCount).
         /// </summary>
         public int MaxPublishRequests { get; set; } = 2;
+
+        /// <summary>
+        /// Maximum number of subscriptions recovering in parallel in a session. Each
+        /// subscription replays its own sequence serially. Set to 1 for serial recovery.
+        /// </summary>
+        public int MaxRepublishConcurrency
+        {
+            get => _maxRepublishConcurrency;
+            set
+            {
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+                _maxRepublishConcurrency = value;
+            }
+        }
+        private int _maxRepublishConcurrency = 8;
 
         /// <summary>
         /// Notification callback dispatch configuration. Each subscription receives responses
@@ -123,6 +138,7 @@ namespace TinyUa.Client
             ReconnectInitialDelayMs = ReconnectInitialDelayMs,
             ReconnectMaxDelayMs = ReconnectMaxDelayMs,
             MaxPublishRequests = MaxPublishRequests,
+            MaxRepublishConcurrency = MaxRepublishConcurrency,
             SubscriptionDispatch = SubscriptionDispatch.Clone(),
             Security = Security.Clone()
         };

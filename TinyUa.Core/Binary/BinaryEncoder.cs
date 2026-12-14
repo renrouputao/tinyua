@@ -64,6 +64,13 @@ namespace TinyUa.Core.Binary
 
         internal int VariantDepth { get; set; }
 
+        internal void ReservePrefix(int size)
+        {
+            if (_position != 0) throw new InvalidOperationException("Prefix must precede the message body.");
+            EnsureCapacity(size);
+            _position = size;
+        }
+
         /// <summary>
         /// Gets the total number of bytes written so far.
         /// </summary>
@@ -80,9 +87,9 @@ namespace TinyUa.Core.Binary
         private void EnsureCapacity(int count)
         {
             int required = _position + count;
-            if (required <= _buffer.Length) return;
             if (required < 0 || count < 0)
                 throw new OutOfMemoryException("BinaryEncoder buffer size overflow");
+            if (required <= _buffer.Length) return;
             // Double in 64-bit space so the loop can't wrap negative and spin forever.
             long newSize = _buffer.Length;
             while (newSize < required) newSize *= 2;
@@ -225,8 +232,12 @@ namespace TinyUa.Core.Binary
                 return;
             }
 
-            var maxByteCount = Encoding.UTF8.GetMaxByteCount(value.Length);
-            EnsureCapacity(4 + maxByteCount);
+            // Avoid growing a reusable encoder based on the worst case for long ASCII strings.
+            int available = _buffer.Length - _position - 4;
+            if (value.Length >= 1024 && (long)value.Length * 3 + 3 > available)
+                EnsureCapacity(checked(4 + Encoding.UTF8.GetByteCount(value)));
+            else
+                EnsureCapacity(checked(4 + Encoding.UTF8.GetMaxByteCount(value.Length)));
 
             int lengthPos = _position;
             _position += 4;
@@ -303,6 +314,15 @@ namespace TinyUa.Core.Binary
             EnsureCapacity(value.Length);
             Buffer.BlockCopy(value, 0, _buffer, _position, value.Length);
             _position += value.Length;
+        }
+
+        // Used for exact-type primitive arrays on little-endian platforms, including matrices.
+        internal void WritePrimitiveArray(Array values)
+        {
+            int bytes = Buffer.ByteLength(values);
+            EnsureCapacity(bytes);
+            Buffer.BlockCopy(values, 0, _buffer, _position, bytes);
+            _position += bytes;
         }
 
         private static long ToWinFileTime(DateTime value)

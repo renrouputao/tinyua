@@ -112,7 +112,7 @@ namespace TinyUa.Core.Types
             // ConvertToTargetType throws (numeric arrays) or corrupts them to "System.T[]"
             // (string arrays). Their elements already carry the correct type from the decoder.
             bool isArrayValue = value is Array && (value.GetType() != typeof(byte[]) || type == VariantType.Byte);
-            if (type != null && value != null && !isArrayValue)
+            if (type != null && value != null && !isArrayValue && type.Value != GuessScalarType(value.GetType()))
                 value = ConvertToTargetType(value, type.Value);
 
             Value = value;
@@ -129,6 +129,11 @@ namespace TinyUa.Core.Types
                 Dimensions = dims;
             }
         }
+
+        // Values returned by the codec already have their wire type. Preserve null arrays
+        // and matrix dimensions without another conversion or scalar boxing operation.
+        internal static Variant FromDecoded(object? value, VariantType type, bool isArray, int[]? dimensions)
+            => new() { Value = value, VariantType = type, IsArray = isArray, Dimensions = dimensions };
 
         private static object ConvertToTargetType(object value, VariantType targetType)
         {
@@ -177,7 +182,7 @@ namespace TinyUa.Core.Types
             return GuessScalarType(type);
         }
 
-        private static VariantType GuessScalarType(Type type)
+        internal static VariantType GuessScalarType(Type type)
         {
             if (type == typeof(bool))
                 return VariantType.Boolean;
@@ -209,6 +214,8 @@ namespace TinyUa.Core.Types
                 return VariantType.Guid;
             if (type == typeof(byte[]))
                 return VariantType.ByteString;
+            if (typeof(System.Xml.XmlElement).IsAssignableFrom(type))
+                return VariantType.XmlElement;
             // ExpandedNodeId derives from NodeId, so this check must precede NodeId.
             if (type == typeof(ExpandedNodeId))
                 return VariantType.ExpandedNodeId;

@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using TinyUa.Core.Logging;
+using TinyUa.Core.Security;
 using TinyUa.Client.Subscriptions;
 
 namespace TinyUa.Client
@@ -52,6 +53,13 @@ namespace TinyUa.Client
             /// <summary>Set maximum reconnect attempts. Default -1 (infinite). Set to 0 to disable.</summary>
             public ClientBuilder WithReconnectRetries(int maxRetries) { _options.ReconnectMaxRetries = maxRetries; return this; }
 
+            /// <summary>Limits concurrent subscription replay and gap recovery requests per session.</summary>
+            public ClientBuilder WithMaxRepublishConcurrency(int maximum)
+            {
+                _options.MaxRepublishConcurrency = maximum;
+                return this;
+            }
+
             /// <summary>Set the session timeout in milliseconds. Default 3600000 (1 hour).</summary>
             public ClientBuilder WithSessionTimeout(int ms) { _options.SessionTimeout = ms; return this; }
 
@@ -75,9 +83,10 @@ namespace TinyUa.Client
             /// </summary>
             public ClientBuilder WithSecurity(string policy)
             {
+                ArgumentException.ThrowIfNullOrWhiteSpace(policy);
                 _options.Security.Policy = policy;
-                if (policy != "None")
-                    _options.Security.Mode = TinyUa.Core.Security.MessageSecurityMode.SignAndEncrypt;
+                _options.Security.Mode = SecurityPolicyFactory.IsSecurePolicy(policy)
+                    ? MessageSecurityMode.SignAndEncrypt : MessageSecurityMode.None;
                 return this;
             }
 

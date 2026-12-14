@@ -54,6 +54,9 @@ namespace TinyUa.Transport
             _receiveChunkLimit = chunkCount == 0 ? MaxIncomingChunkCount : (int)Math.Min(chunkCount, MaxIncomingChunkCount);
         }
 
+        internal uint ReceiveMessageLimit => (uint)_receiveMessageLimit;
+        internal uint ReceiveChunkLimit => (uint)_receiveChunkLimit;
+
         private void ValidateSend(int bodyLength, int chunks)
         {
             if ((_sendMessageLimit != 0 && bodyLength > _sendMessageLimit)
@@ -75,6 +78,8 @@ namespace TinyUa.Transport
         internal ChannelSecurityToken PrevSecurityToken { get; }
         internal byte[]? LocalNonce { get; private set; }
         internal byte[]? RemoteNonce { get; private set; }
+        private byte[]? _nextLocalNonce;
+        private byte[]? _nextRemoteNonce;
 
         internal SecureConnection(SecurityPolicy securityPolicy)
         {
@@ -100,6 +105,8 @@ namespace TinyUa.Transport
             {
                 if (requestType == SecurityTokenRequestType.Issue)
                 {
+                    PrevSecurityToken.TokenId = NextSecurityToken.TokenId = 0;
+                    _nextLocalNonce = _nextRemoteNonce = null;
                     SecurityToken.ChannelId = token.ChannelId;
                     SecurityToken.TokenId = token.TokenId;
                     SecurityToken.CreatedAt = token.CreatedAt;
@@ -131,8 +138,8 @@ namespace TinyUa.Transport
                     NextSecurityToken.InstalledTicks = Environment.TickCount64;
                     NextSecurityToken.RevisedLifetime = token.RevisedLifetime;
 
-                    LocalNonce = clientNonce;
-                    RemoteNonce = serverNonce;
+                    _nextLocalNonce = clientNonce;
+                    _nextRemoteNonce = serverNonce;
 
                     SecurityDebugLogger.LogStage("SecureConnection.SetChannel",
                         ("requestType", "Renew"),
@@ -149,20 +156,15 @@ namespace TinyUa.Transport
 
         internal OpenSecureChannelResult Open(OpenSecureChannelParameters parameters, IServerContext server)
         {
-            LocalNonce = new byte[SecurityPolicy.NonceLength];
-            if (LocalNonce.Length > 0)
-            {
-                RandomNumberGenerator.Fill(LocalNonce);
-            }
-            RemoteNonce = parameters.ClientNonce;
-
             var response = new OpenSecureChannelResult
             {
-                ServerNonce = LocalNonce
+                ServerNonce = RandomNumberGenerator.GetBytes(SecurityPolicy.NonceLength)
             };
 
             if (!_isOpen || parameters.RequestType == SecurityTokenRequestType.Issue)
             {
+                LocalNonce = response.ServerNonce;
+                RemoteNonce = parameters.ClientNonce;
                 _isOpen = true;
                 SecurityToken.TokenId = 13;
                 SecurityToken.ChannelId = server.GetNewChannelId();
@@ -177,6 +179,8 @@ namespace TinyUa.Transport
             }
             else
             {
+                _nextLocalNonce = response.ServerNonce;
+                _nextRemoteNonce = parameters.ClientNonce;
                 NextSecurityToken.ChannelId = SecurityToken.ChannelId;
                 NextSecurityToken.TokenId = SecurityToken.TokenId + 1;
                 NextSecurityToken.RevisedLifetime = parameters.RequestedLifetime;
@@ -192,6 +196,7 @@ namespace TinyUa.Transport
         internal void Close()
         {
             _isOpen = false;
+            ClearIncoming();
         }
 
         /// <summary>
@@ -216,6 +221,10 @@ namespace TinyUa.Transport
                 // empty Next slot into Current and zero the channel/token ids.
                 if (NextSecurityToken.TokenId == 0) return;
 
+                // If the peer sent no MSG during the last lifetime, receive keys are
+                // still one generation behind. Catch up before advancing the nonce pair.
+                if (PrevSecurityToken.TokenId != 0) RetirePreviousToken();
+
                 PrevSecurityToken.ChannelId = SecurityToken.ChannelId;
                 PrevSecurityToken.TokenId = SecurityToken.TokenId;
                 PrevSecurityToken.CreatedAt = SecurityToken.CreatedAt;
@@ -234,6 +243,9 @@ namespace TinyUa.Transport
                 NextSecurityToken.InstalledTicks = 0;
                 NextSecurityToken.RevisedLifetime = 0;
 
+                LocalNonce = _nextLocalNonce;
+                RemoteNonce = _nextRemoteNonce;
+                _nextLocalNonce = _nextRemoteNonce = null;
                 SecurityPolicy.MakeLocalSymmetricKey(RemoteNonce, LocalNonce);
             }
         }
@@ -365,7 +377,7 @@ namespace TinyUa.Transport
 
         /// <summary>
         /// Writes the fixed 24-byte MSG frame prefix for an unsecured single chunk. The caller
-        /// can gather-write this prefix with the already encoded body, avoiding a full body copy.
+        /// writes it into the space reserved by the request encoder, avoiding a full body copy.
         /// </summary>
         internal bool TryWriteUnsecuredMessageHeader(
             ArraySegment<byte> body, byte[] messageType, uint requestId, Span<byte> destination)
@@ -411,14 +423,16 @@ namespace TinyUa.Transport
             {
                 var decoder = new BinaryDecoder(body.Array, body.Offset, body.Count);
                 var securityHeader = SymmetricAlgorithmHeader.Decode(decoder);
-                CheckSymmetricHeader(securityHeader);
-
                 var chunk = new MessageChunk(SecurityPolicy.SymmetricCryptography)
                 {
                     MessageHeader = header,
                     SecurityHeader = securityHeader
                 };
-                MessageChunk.DecryptInto(chunk, decoder);
+                lock (_tokenLock)
+                {
+                    CheckSymmetricHeader(securityHeader);
+                    MessageChunk.DecryptInto(chunk, decoder, poolIntermediate: true);
+                }
                 return Receive(chunk);
             }
 
@@ -508,42 +522,49 @@ namespace TinyUa.Transport
             PrevSecurityToken.RevisedLifetime = 0;
         }
 
+        private void ClearIncoming()
+        {
+            foreach (var part in _incomingParts) part.ReleaseBody();
+            _incomingParts.Clear();
+            _incomingMessageSize = 0;
+        }
+
         private object? Receive(MessageChunk chunk)
         {
-            CheckIncomingChunk(chunk);
-            if (chunk.MessageHeader.ChunkType == ChunkType.Abort)
+            bool added = false;
+            bool retain = false;
+            try
             {
-                _incomingParts.Clear();
-                _incomingMessageSize = 0;
-                var error = ErrorMessage.Decode(new BinaryDecoder(chunk.Body));
-                return new AbortedMessage(chunk.SequenceHeader.RequestId, error.Error, error.Reason);
-            }
+                CheckIncomingChunk(chunk);
+                if (chunk.MessageHeader.ChunkType == ChunkType.Abort)
+                {
+                    var error = ErrorMessage.Decode(new BinaryDecoder(chunk.Body.Array!, chunk.Body.Offset, chunk.Body.Count));
+                    return new AbortedMessage(chunk.SequenceHeader.RequestId, error.Error, error.Reason);
+                }
 
-            if (_incomingParts.Count >= _receiveChunkLimit
-                || chunk.Body.Length > _receiveMessageLimit - _incomingMessageSize)
+                if (_incomingParts.Count >= _receiveChunkLimit ||
+                    chunk.Body.Count > _receiveMessageLimit - _incomingMessageSize)
+                    throw new UaException(0x80000000,
+                        $"Incoming message exceeds limits ({_receiveChunkLimit} chunks, {_receiveMessageLimit} bytes)");
+
+                _incomingParts.Add(chunk);
+                added = true;
+                _incomingMessageSize += chunk.Body.Count;
+                if (chunk.MessageHeader.ChunkType == ChunkType.Intermediate)
+                {
+                    retain = true;
+                    return null;
+                }
+                if (chunk.MessageHeader.ChunkType == ChunkType.Single)
+                    return new Message(_incomingParts, _incomingMessageSize);
+
+                throw new UaException(0x80000000, $"Unsupported chunk type: {(char)chunk.MessageHeader.ChunkType}");
+            }
+            finally
             {
-                _incomingParts.Clear();
-                _incomingMessageSize = 0;
-                throw new UaException(0x80000000,
-                    $"Incoming message exceeds limits ({MaxIncomingChunkCount} chunks, {MaxIncomingMessageSize} bytes)");
+                if (!added) chunk.ReleaseBody();
+                if (!retain) ClearIncoming();
             }
-            _incomingParts.Add(chunk);
-            _incomingMessageSize += chunk.Body.Length;
-
-            if (chunk.MessageHeader.ChunkType == ChunkType.Intermediate)
-            {
-                return null;
-            }
-
-            if (chunk.MessageHeader.ChunkType == ChunkType.Single)
-            {
-                var message = new Message(new List<MessageChunk>(_incomingParts));
-                _incomingParts.Clear();
-                _incomingMessageSize = 0;
-                return message;
-            }
-
-            throw new UaException(0x80000000, $"Unsupported chunk type: {(char)chunk.MessageHeader.ChunkType}");
         }
 
         private void CheckIncomingChunk(MessageChunk chunk)

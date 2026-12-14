@@ -105,51 +105,28 @@ public class ConcurrencyTests
     }
 
     [Fact]
-    public async Task GetOrCreateDefaultSubscription_AwaitsPendingTcs_Dedup()
+    public async Task SubscriptionRegistry_ConcurrentWaitersShareOneCreation()
     {
 
-        var client = new UaClient("opc.tcp://localhost:4840");
-        try
-        {
-            var registry = GetPrivateField(client, "_subscriptions")!;
-            var dict = (Dictionary<double, TaskCompletionSource<Subscription>>)
-                GetPrivateField(registry, "_pendingCreates")!;
-            var pendingTcs = new TaskCompletionSource<Subscription>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            dict[1000.0] = pendingTcs;
-
-            var fakeSub = CreateTestSubscription();
-            var method = GetPrivateMethod(typeof(UaClient), "GetOrCreateDefaultSubscriptionAsync");
-
-            var invokeTask = (Task<Subscription>)method.Invoke(client,
-                new object?[] { 1000.0, CancellationToken.None })!;
-
-            pendingTcs.SetResult(fakeSub);
-            var result = await invokeTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Same(fakeSub, result);
-
-            fakeSub.Dispose();
-        }
-        finally { await client.DisposeAsync(); }
+        var registry = new SubscriptionRegistry();
+        var pending = new TaskCompletionSource<Subscription>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var fakeSub = CreateTestSubscription();
+        var first = registry.GetOrCreateAsync(1000, () => pending.Task);
+        var second = registry.GetOrCreateAsync(1000, () => throw new InvalidOperationException("Duplicate creation"));
+        Assert.False(second.IsCompleted);
+        pending.SetResult(fakeSub);
+        Assert.Same(fakeSub, await first);
+        Assert.Same(fakeSub, await second.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
-    public async Task GetOrCreateDefaultSubscription_FailedCreate_RemovesPendingEntry()
+    public async Task SubscriptionRegistry_FailedCreationAllowsRetry()
     {
-
-        var client = new UaClient("opc.tcp://localhost:4840");
-        await client.DisposeAsync();
-
-        var method = GetPrivateMethod(typeof(UaClient), "GetOrCreateDefaultSubscriptionAsync");
-        var task = (Task<Subscription>)method.Invoke(client,
-            new object?[] { 1000.0, CancellationToken.None })!;
-
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => task);
-
-        var registry = GetPrivateField(client, "_subscriptions")!;
-        var dict = (Dictionary<double, TaskCompletionSource<Subscription>>)
-            GetPrivateField(registry, "_pendingCreates")!;
-        Assert.Empty(dict);
+        var registry = new SubscriptionRegistry();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            registry.GetOrCreateAsync(1000, () => throw new ObjectDisposedException("client")));
+        using var replacement = CreateTestSubscription();
+        Assert.Same(replacement, await registry.GetOrCreateAsync(1000, () => Task.FromResult(replacement)));
     }
 
     [Fact]

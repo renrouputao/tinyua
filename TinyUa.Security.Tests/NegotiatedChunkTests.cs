@@ -148,6 +148,40 @@ public class NegotiatedChunkTests
     }
 
     [Fact]
+    public async Task CanConnectUsingBracketedIPv6Endpoint()
+    {
+        if (!Socket.OSSupportsIPv6) return;
+        using var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+        listener.Start();
+        var url = new Uri($"opc.tcp://[::1]:{((IPEndPoint)listener.LocalEndpoint).Port}");
+        using var client = new UaSocketClient(3000);
+        await client.ConnectAsync(url.DnsSafeHost, url.Port);
+        using var peer = await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.True(peer.Connected);
+    }
+
+    [Theory]
+    [InlineData(0u, 0u, 67108864u, 1024u)]
+    [InlineData(16777216u, 5000u, 16777216u, 1024u)]
+    [InlineData(uint.MaxValue, 4u, 67108864u, 4u)]
+    public async Task HelloAdvertisesEffectiveReceiveLimits(uint size, uint chunks, uint expectedSize, uint expectedChunks)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var deadline = new CancellationTokenSource(5000);
+        using var client = new UaSocketClient(3000);
+        await client.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, deadline.Token);
+        using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+        var hello = client.SendHelloAsync("opc.tcp://localhost", size, chunks, deadline.Token);
+        var frame = await ReadFrameAsync(peer.GetStream(), deadline.Token);
+        var advertised = Hello.Decode(new BinaryDecoder(frame, 8, frame.Length - 8));
+        Assert.Equal(expectedSize, advertised.MaxMessageSize);
+        Assert.Equal(expectedChunks, advertised.MaxChunkCount);
+        deadline.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => hello);
+    }
+
+    [Fact]
     public async Task Hello_SmallerServerReceiveBuffer_ChunksSubsequentRequests()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

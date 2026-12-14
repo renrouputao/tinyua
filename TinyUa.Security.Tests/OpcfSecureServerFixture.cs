@@ -36,6 +36,10 @@ public sealed class OpcfSecureServerFixture : IDisposable
     private readonly ApplicationInstance _app;
     private readonly string _certStorePath;
 
+    internal int CountSubscriptions(string sessionId) =>
+        _server.CurrentInstance.SubscriptionManager.GetSubscriptions()
+            .Count(sub => sub.SessionId?.ToString() == sessionId);
+
     public OpcfSecureServerFixture()
     {
         // Mirror OPCF trace to the test console so startup failures are diagnosable.

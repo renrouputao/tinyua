@@ -197,9 +197,18 @@ public partial class Subscription
                 _lastSequenceNumber = 0;
                 _lastDeliveredSequence = 0;
                 _failedSequence = 0;
+                _historyLost = false;
+                _refreshPending = null;
+                _queuedNotifications.Clear();
                 _acknowledgements.Clear();
                 _acknowledgementsInFlight.Clear();
                 items = MonitoredItems.Values.ToArray();
+                foreach (var item in items)
+                {
+                    item.LastSourceTime = null;
+                    item.FromRefresh = false;
+                    item.LastScalar = null;
+                }
             }
             foreach (var group in items.GroupBy(item => (item.SamplingInterval, item.QueueSize)))
             {

@@ -40,7 +40,7 @@ namespace TinyUa.Client.Connection
         internal async Task ConnectAsync(string endpointUrl, CancellationToken cancellationToken = default)
         {
             var uri = new Uri(endpointUrl);
-            var host = uri.Host;
+            var host = uri.DnsSafeHost;
             var port = uri.Port > 0 ? uri.Port : 4840;
 
             var security = _options.Security;

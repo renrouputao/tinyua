@@ -36,7 +36,7 @@ namespace TinyUa.Client.Discovery
             cancellationToken.ThrowIfCancellationRequested();
 
             var uri = new Uri(endpointUrl);
-            var host = uri.Host;
+            var host = uri.DnsSafeHost;
             var port = uri.Port <= 0 ? 4840 : uri.Port;
 
             EndpointDescription[]? endpoints;

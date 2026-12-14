@@ -131,7 +131,9 @@ namespace TinyUa.Core.Types
             [0x80060000] = "BadEncodingError",
             [0x80070000] = "BadDecodingError",
             [0x80080000] = "BadEncodingLimitsExceeded",
+            [0x800A0000] = "BadTimeout",
             [0x801F0000] = "BadUserAccessDenied",
+            [0x80280000] = "BadSubscriptionIdInvalid",
             [0x80320000] = "BadWaitingForInitialData",
             [0x80330000] = "BadNodeIdInvalid",
             [0x80340000] = "BadNodeIdUnknown",
@@ -149,6 +151,10 @@ namespace TinyUa.Core.Types
             [0x80730000] = "BadWriteNotSupported",
             [0x80740000] = "BadTypeMismatch",
             [0x80760000] = "BadArgumentsMissing",
+            [0x80780000] = "BadTooManyPublishRequests",
+            [0x80790000] = "BadNoSubscription",
+            [0x807A0000] = "BadSequenceNumberUnknown",
+            [0x807B0000] = "BadMessageNotAvailable",
             [0x80890000] = "BadConfigurationError",
             [0x80AB0000] = "BadInvalidArgument",
             [0x80B60000] = "BadSyntaxError",
@@ -535,14 +541,10 @@ namespace TinyUa.Core.Types
         /// <returns>A new <see cref="ExtensionObject"/> decoded from the stream.</returns>
         public static ExtensionObject Decode(BinaryDecoder decoder)
         {
-            var obj = new ExtensionObject();
-            obj.TypeId = NodeIdCodec.Decode(decoder);
-            obj.Encoding = decoder.ReadByte();
-
-            if (obj.Encoding > 2) throw new UaException(0x80070000, $"Unknown ExtensionObject encoding: {obj.Encoding}");
-            if (obj.Encoding != 0) obj.Body = decoder.ReadByteString();
-
-            return obj;
+            var type = NodeIdCodec.Decode(decoder);
+            byte encoding = decoder.ReadByte();
+            if (encoding > 2) throw new UaException(0x80070000, $"Unknown ExtensionObject encoding: {encoding}");
+            return new ExtensionObject(type, encoding == 0 ? null : decoder.ReadByteString()) { Encoding = encoding };
         }
     }
 

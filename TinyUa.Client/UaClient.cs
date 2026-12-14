@@ -111,7 +111,8 @@ namespace TinyUa.Client
 
         /// <summary>
         /// Raised when subscriptions are recovered after reconnect.
-        /// Argument is <c>true</c> for lossless recovery (no data lost), <c>false</c> if subscriptions were rebuilt with potential data loss.
+        /// Argument is <c>false</c> when a subscription was rebuilt or a known history gap remains,
+        /// even when current values could be refreshed successfully.
         /// </summary>
         public event Action<bool>? SubscriptionsRecovered;
 
@@ -143,7 +144,7 @@ namespace TinyUa.Client
             _options = options.Clone();
             _logger = logger ?? NullLogger.Instance;
             _client = new UaConnection((int)_options.Timeout, _logger);
-            _subscriptionRouter = new SubscriptionRouter(_client, _logger);
+            _subscriptionRouter = new SubscriptionRouter(_client, _logger, _options.MaxRepublishConcurrency);
             _orchestrator = new ConnectionOrchestrator(_client, _options, _logger);
             _stateMachine.StateChanged += RaiseStateChanged;
         }
@@ -315,6 +316,11 @@ namespace TinyUa.Client
             _reconnectEngine?.Dispose();
             var engine = new ReconnectEngine(_client, _options, _logger, _subscriptions);
             _reconnectEngine = engine;
+            engine.ReconnectStarting += () =>
+            {
+                StopAndDisposeKeepAlive();
+                foreach (var sub in _subscriptions.Snapshot()) sub.StopPublishing();
+            };
             _reconnectEngine.ReconnectCompleted += (lossless) =>
             {
                 if (!_stateMachine.Transition(state => !IsDisposed && !_stopRequested
@@ -515,15 +521,6 @@ namespace TinyUa.Client
                 return state == ClientState.Reconnecting ? null : ClientState.Reconnecting;
             });
 
-            if (stateChanged)
-            {
-                StopAndDisposeKeepAlive();
-                foreach (var sub in _subscriptions.Snapshot())
-                {
-                    try { sub.StopPublishing(); } catch { }
-                }
-            }
-
             return new ReconnectRequest(engine, endpointUrl, canReconnect, stateChanged);
         }
 
@@ -606,7 +603,7 @@ namespace TinyUa.Client
                 catch (Exception ex) when (attempt == 0 && operationName != "Write" && IsConnectionError(ex))
                 {
                     _logger.LogWarning(ex, $"{operationName} failed with connection error — reconnecting and retrying");
-                    EnterReconnecting();
+                    StartBackgroundReconnect();
                     continue;
                 }
                 catch (Exception ex)
@@ -750,7 +747,7 @@ namespace TinyUa.Client
         }
 
         /// <summary>
-        /// Write a strongly-typed value without returning a status code. Use when the result is not needed.
+        /// Writes a value and ignores the node status. Use WriteValueCheckedAsync to require a Good result.
         /// </summary>
         /// <typeparam name="T">The value type.</typeparam>
         /// <param name="nodeId">The target node.</param>
@@ -763,7 +760,7 @@ namespace TinyUa.Client
         }
 
         /// <summary>
-        /// Write a strongly-typed value using a string NodeId.
+        /// Writes a value by string NodeId and ignores the node status. Use WriteValueCheckedAsync to require a Good result.
         /// </summary>
         /// <typeparam name="T">The value type.</typeparam>
         /// <param name="nodeIdString">The NodeId string.</param>
@@ -774,8 +771,27 @@ namespace TinyUa.Client
             if (string.IsNullOrEmpty(nodeIdString))
                 throw new ArgumentException("NodeId string cannot be null or empty", nameof(nodeIdString));
             var nodeId = ParseNodeId(nodeIdString);
-            await WriteAsync(nodeId, value!, cancellationToken).ConfigureAwait(false);
+            await WriteValueAsync(nodeId, value, cancellationToken).ConfigureAwait(false);
         }
+
+        /// <summary>
+        /// Writes once and requires a Good node status. Missing results also cause an exception,
+        /// including when the client uses ErrorMode.ReturnNull.
+        /// </summary>
+        /// <exception cref="UaOperationException">The write was rejected or its result is unknown.</exception>
+        public async Task WriteValueCheckedAsync<T>(NodeId nodeId, T value, CancellationToken cancellationToken = default)
+        {
+            var result = await WriteAsync(nodeId, value!, cancellationToken).ConfigureAwait(false);
+            if (result == null)
+                throw new UaOperationException($"Write to {nodeId} returned no result.");
+            if (!result.StatusCode.IsGood)
+                throw new UaOperationException($"Write to {nodeId} failed with {result.StatusCode.GetStatusText()} (0x{result.StatusCode.Value:X8}).",
+                    new UaException(result.StatusCode.Value));
+        }
+
+        /// <summary>Writes by string NodeId and requires a Good node status.</summary>
+        public Task WriteValueCheckedAsync<T>(string nodeIdString, T value, CancellationToken cancellationToken = default)
+            => WriteValueCheckedAsync(ParseNodeId(nodeIdString), value, cancellationToken);
 
         /// <summary>
         /// Browse the children of a node. Each <see cref="BrowseResult"/> contains a
@@ -821,9 +837,9 @@ namespace TinyUa.Client
         }
 
         private Task<Subscription> GetOrCreateDefaultSubscriptionAsync(double interval, CancellationToken cancellationToken)
-            => _subscriptions.GetOrCreateAsync(interval, () => CreateAndRegisterSubscriptionAsync(interval, cancellationToken), cancellationToken);
+            => _subscriptions.GetOrCreateAsync(interval, () => CreateAndRegisterSubscriptionAsync(interval), cancellationToken);
 
-        private async Task<Subscription> CreateAndRegisterSubscriptionAsync(double publishingInterval, CancellationToken cancellationToken)
+        private async Task<Subscription> CreateAndRegisterSubscriptionAsync(double publishingInterval)
         {
             ThrowIfDisposed();
             var engine = _reconnectEngine;
@@ -833,13 +849,13 @@ namespace TinyUa.Client
                 autoStart: false,
                 _options.MaxPublishRequests,
                 _logger,
-                _options.SubscriptionDispatch, cancellationToken).ConfigureAwait(false);
+                _options.SubscriptionDispatch).ConfigureAwait(false);
 
             lock (_lifecycleLock)
             {
                 if (!ReferenceEquals(engine, _reconnectEngine) || _stopRequested || !IsConnected || IsDisposed)
                 {
-                    sub.Invalidate();
+                    sub.Dispose();
                     throw new UaConnectionException("Connection stopped during subscription creation.");
                 }
                 _subscriptions.Add(sub);

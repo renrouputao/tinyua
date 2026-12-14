@@ -46,6 +46,7 @@ namespace TinyUa.Client.Connection
         internal NodeId AuthenticationToken { get; set; }
         internal bool DebugMode { get; set; }
         internal uint RevisedChannelLifetime => _revisedChannelLifetime;
+        internal long ChannelInstalledTicks => _connection.SecurityToken.InstalledTicks;
 
         internal UaSocketClient(int timeout = 1000, SecurityPolicy? securityPolicy = null, ILogger? logger = null)
         {
@@ -76,7 +77,7 @@ namespace TinyUa.Client.Connection
 
         internal async Task ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
         {
-            _socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            _socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
             _socket.NoDelay = true;
 
             _socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
@@ -118,10 +119,8 @@ namespace TinyUa.Client.Connection
         }
 
         /// <summary>
-        /// Writes a request while the caller owns <see cref="_sendLock"/>. Unsecured MSG frames
-        /// are sent as [24-byte header, encoded body] with socket gather I/O, so the body is not
-        /// copied into a transient full-frame array. The loop deliberately handles partial sends;
-        /// TCP does not guarantee that a vectored send consumes every segment.
+        /// Writes a request while the caller owns the send lock and the encoder.
+        /// NetworkStream completes the entire write before the encoder returns to the pool.
         /// </summary>
         private async Task<int> WriteMessageAsync(
             ArraySegment<byte> body, byte[] messageType, uint requestId, CancellationToken cancellationToken = default)
@@ -154,83 +153,32 @@ namespace TinyUa.Client.Connection
         private async Task<int> WriteMessageCoreAsync(ArraySegment<byte> body, byte[] messageType, uint requestId, CancellationToken cancellationToken)
         {
 
-            using var header = BufferLease.Rent(24);
-            if (_connection.TryWriteUnsecuredMessageHeader(body, messageType, requestId, header.CapacitySpan))
+            if (body.Offset == 24 && _connection.TryWriteUnsecuredMessageHeader(
+                body, messageType, requestId, body.Array!.AsSpan(0, 24)))
             {
-                header.Length = 24;
-                await SendSegmentsAsync(header.Segment, body, cancellationToken).ConfigureAwait(false);
+                await _stream!.WriteAsync(body.Array.AsMemory(0, 24 + body.Count), cancellationToken).ConfigureAwait(false);
                 return 24 + body.Count;
             }
 
             var chunks = _connection.CreateMessageChunks(body, messageType, requestId);
-            var total = 0;
-            try
+            int total = 0;
+            foreach (var chunk in chunks)
             {
-                foreach (var chunk in chunks)
-                {
-                    using var message = chunk.ToBufferLease();
-                    await _stream!.WriteAsync(message.Array, 0, message.Length, cancellationToken).ConfigureAwait(false);
-                    total += message.Length;
-                }
-                return total;
+                using var wire = chunk.ToBufferLease();
+                await _stream!.WriteAsync(wire.Memory, cancellationToken).ConfigureAwait(false);
+                total += wire.Length;
             }
-            finally
-            {
-                foreach (var chunk in chunks)
-                    if (!ReferenceEquals(chunk.Body, body.Array))
-                        System.Security.Cryptography.CryptographicOperations.ZeroMemory(chunk.Body);
-            }
+            return total;
         }
 
-        private async Task SendSegmentsAsync(
-            ArraySegment<byte> first, ArraySegment<byte> second, CancellationToken cancellationToken)
+        private ArraySegment<byte> EncodeRequest<T>(BinaryEncoder encoder, T request, byte[] messageType) where T : IEncodable
         {
-            var socket = _socket ?? throw new InvalidOperationException("Socket is not connected");
-            // The gather-send overload has no cancellation support on .NET 8. For
-            // cancellable handshakes use the memory overload and await actual I/O completion
-            // before returning any pooled header/body buffers.
-            if (cancellationToken.CanBeCanceled)
-            {
-                foreach (var segment in new[] { first, second })
-                {
-                    var remaining = segment.AsMemory();
-                    while (!remaining.IsEmpty)
-                    {
-                        var sent = await socket.SendAsync(remaining, SocketFlags.None, cancellationToken)
-                            .ConfigureAwait(false);
-                        if (sent <= 0)
-                            throw new SocketException((int)SocketError.ConnectionReset);
-                        remaining = remaining.Slice(sent);
-                    }
-                }
-                return;
-            }
-            var segments = new List<ArraySegment<byte>>(2) { first, second };
-
-            while (segments.Count > 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                int sent = await socket.SendAsync((IList<ArraySegment<byte>>)segments, SocketFlags.None)
-                    .ConfigureAwait(false);
-                if (sent <= 0)
-                    throw new SocketException((int)SocketError.ConnectionReset);
-
-                while (sent > 0 && segments.Count > 0)
-                {
-                    var current = segments[0];
-                    if (sent >= current.Count)
-                    {
-                        sent -= current.Count;
-                        segments.RemoveAt(0);
-                    }
-                    else
-                    {
-                        segments[0] = new ArraySegment<byte>(
-                            current.Array!, current.Offset + sent, current.Count - sent);
-                        sent = 0;
-                    }
-                }
-            }
+            // Reserve the None single-frame prefix up front. Chunked requests just skip it.
+            int prefix = _securityPolicy.SecurityMode == MessageSecurityMode.None &&
+                !MessageType.Equals(messageType, MessageType.SecureOpen) ? 24 : 0;
+            if (prefix != 0) encoder.ReservePrefix(prefix);
+            request.Encode(encoder);
+            return encoder.GetBuffer().Slice(prefix);
         }
 
         private void CloseTransport()
@@ -297,33 +245,28 @@ namespace TinyUa.Client.Connection
         internal async Task<Acknowledge> SendHelloAsync(string endpointUrl, uint maxMessageSize = 0,
             uint maxChunkCount = 0, CancellationToken cancellationToken = default)
         {
+            _connection.SetReceiveLimits(maxMessageSize, maxChunkCount);
             var hello = new Hello
             {
                 EndpointUrl = endpointUrl,
-                MaxMessageSize = maxMessageSize,
-                MaxChunkCount = maxChunkCount
+                MaxMessageSize = _connection.ReceiveMessageLimit,
+                MaxChunkCount = _connection.ReceiveChunkLimit
             };
 
             var encoder = RentEncoder();
             try
             {
+                encoder.ReservePrefix(8);
                 hello.Encode(encoder);
-                var body = encoder.GetBuffer();
-                using var header = BufferLease.Rent(8);
-                var bytes = header.Array;
-                bytes[0] = MessageType.Hello[0];
-                bytes[1] = MessageType.Hello[1];
-                bytes[2] = MessageType.Hello[2];
-                bytes[3] = ChunkType.Single;
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), (uint)(8 + body.Count));
-                header.Length = 8;
-
-                _logger.LogDebug($"Sending Hello: {header.Length + body.Count} bytes");
+                var frame = encoder.GetBuffer();
+                "HELF"u8.CopyTo(frame.AsSpan());
+                BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4, 4), (uint)frame.Count);
+                _logger.LogDebug($"Sending Hello: {frame.Count} bytes");
                 using var writeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 if (_timeout > 0) writeCancellation.CancelAfter(_timeout);
                 try
                 {
-                    await SendSegmentsAsync(header.Segment, body, writeCancellation.Token).ConfigureAwait(false);
+                    await _stream!.WriteAsync(frame.AsMemory(), writeCancellation.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -368,7 +311,6 @@ namespace TinyUa.Client.Connection
                 if (ack.SendBufferSize < 8192) throw new UaException(0x80810000, "Invalid server send buffer size.");
                 _maxReceivePacketSize = Math.Min(hello.ReceiveBufferSize, ack.SendBufferSize);
                 _connection.ApplyAcknowledge(ack, hello.SendBufferSize);
-                _connection.SetReceiveLimits(maxMessageSize, maxChunkCount);
                 _logger.LogDebug($"Hello acknowledged: receiveBuffer={ack.ReceiveBufferSize}, sendBuffer={ack.SendBufferSize}, maxMessage={ack.MaxMessageSize}, maxChunks={ack.MaxChunkCount}");
                 StartReceiveLoop();
                 return ack;
@@ -462,10 +404,9 @@ namespace TinyUa.Client.Connection
             messageType ??= MessageType.SecureMessage;
 
             var encoder = RentEncoder();
-            try { request.Encode(encoder); }
+            ArraySegment<byte> bodySegment;
+            try { bodySegment = EncodeRequest(encoder, request, messageType); }
             catch { ReturnEncoder(encoder); throw; }
-
-            var bodySegment = encoder.GetBuffer();
 
             bool debugEnabled;
             try
@@ -573,9 +514,9 @@ namespace TinyUa.Client.Connection
             messageType ??= MessageType.SecureMessage;
 
             var enc = RentEncoder();
-            try { request.Encode(enc); }
+            ArraySegment<byte> bodySegment;
+            try { bodySegment = EncodeRequest(enc, request, messageType); }
             catch { ReturnEncoder(enc); throw; }
-            var bodySegment = enc.GetBuffer();
 
             var requestId = Interlocked.Increment(ref _requestId);
             var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -886,6 +827,7 @@ namespace TinyUa.Client.Connection
             }
             finally
             {
+                _connection.Close();
                 BufferLease.ReturnSharedArray(buf);
 
                 var unexpectedExit = _running || _writeFailure != null;

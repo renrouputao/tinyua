@@ -10,10 +10,13 @@ namespace TinyUa.Client.Services
     /// </summary>
     public class WriteValue : IEncodable
     {
+        private NodeId? _nodeId;
+        private DataValue? _value;
+
         /// <summary>
         /// Gets or sets the NodeId of the node to write.
         /// </summary>
-        public NodeId NodeId { get; set; } = new NodeId();
+        public NodeId NodeId { get => _nodeId ??= new NodeId(); set => _nodeId = value; }
 
         /// <summary>
         /// Gets or sets the attribute ID to write. Defaults to 13 (<see cref="AttributeId.Value"/>).
@@ -28,7 +31,7 @@ namespace TinyUa.Client.Services
         /// <summary>
         /// Gets or sets the data value to write, including the variant value and optional status/timestamps.
         /// </summary>
-        public DataValue Value { get; set; } = new DataValue();
+        public DataValue Value { get => _value ??= new DataValue(); set => _value = value; }
 
         /// <summary>
         /// Encodes this write value into the OPC UA binary format.
@@ -144,8 +147,10 @@ namespace TinyUa.Client.Services
     /// </summary>
     public class WriteResult
     {
+        private NodeId? _nodeId;
+
         /// <summary>The NodeId that was written.</summary>
-        public NodeId NodeId { get; init; } = new NodeId();
+        public NodeId NodeId { get => _nodeId ??= new NodeId(); init => _nodeId = value; }
 
         /// <summary>The status code returned by the server for this write.</summary>
         public StatusCode StatusCode { get; init; }

@@ -72,10 +72,12 @@ namespace TinyUa.Client.Services
     /// </summary>
     public class ReadValueId : IEncodable
     {
+        private NodeId? _nodeId;
+
         /// <summary>
         /// Gets or sets the NodeId of the node to read.
         /// </summary>
-        public NodeId NodeId { get; set; } = new NodeId();
+        public NodeId NodeId { get => _nodeId ??= new NodeId(); set => _nodeId = value; }
 
         /// <summary>
         /// Gets or sets the attribute to read. Defaults to <see cref="AttributeId.Value"/>.
@@ -207,6 +209,7 @@ namespace TinyUa.Client.Services
                 }
             }
 
+            decoder.SkipDiagnosticInfos();
             return response;
         }
     }
@@ -216,8 +219,10 @@ namespace TinyUa.Client.Services
     /// </summary>
     public class ReadResult
     {
+        private NodeId? _nodeId;
+
         /// <summary>The NodeId that was read.</summary>
-        public NodeId NodeId { get; init; } = new NodeId();
+        public NodeId NodeId { get => _nodeId ??= new NodeId(); init => _nodeId = value; }
 
         /// <summary>The status code for this read. Always present, even if <see cref="DataValue"/> is null.</summary>
         public StatusCode StatusCode { get; init; } = StatusCode.Bad;

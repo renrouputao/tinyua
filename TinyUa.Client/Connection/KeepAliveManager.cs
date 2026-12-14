@@ -4,7 +4,7 @@ using TinyUa.Client.Services;
 
 namespace TinyUa.Client.Connection;
 
-/// <summary>One cancellable scheduler owns channel renewal and idle session heartbeats.</summary>
+/// <summary>Renewal and heartbeat have independent deadlines and share shutdown.</summary>
 internal sealed class KeepAliveManager : IDisposable
 {
     private readonly UaConnection _client;
@@ -47,30 +47,37 @@ internal sealed class KeepAliveManager : IDisposable
     internal void Start()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        _loop ??= RunAsync(_stop.Token);
+        _loop ??= Task.WhenAll(RunAsync(true, _stop.Token), RunAsync(false, _stop.Token));
     }
 
-    private async Task RunAsync(CancellationToken ct)
+    internal static int RenewalDelay(uint revised, int fallback, long installed, long now)
     {
-        var renewInterval = ComputeChannelRenewInterval(_channelLifetimeMs);
-        var nextRenew = Environment.TickCount64 + renewInterval;
+        int lifetime = revised == 0 ? fallback : (int)Math.Min(revised, int.MaxValue);
+        long age = installed == 0 ? 0 : Math.Max(0, now - installed);
+        return (int)Math.Max(1, ComputeChannelRenewInterval(lifetime) - age);
+    }
+
+    private async Task RunAsync(bool renewChannel, CancellationToken ct)
+    {
+        if (!renewChannel && _sessionIdleThresholdMs <= 0) return;
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                var delay = nextRenew - Environment.TickCount64;
-                if (_sessionIdleThresholdMs > 0)
-                    delay = Math.Min(delay, _sessionIdleThresholdMs - _client.IdleMilliseconds);
-                await Task.Delay((int)Math.Clamp(delay, 1, int.MaxValue), ct).ConfigureAwait(false);
-                if (Environment.TickCount64 >= nextRenew)
+                if (renewChannel)
                 {
+                    int delay = RenewalDelay(_client.RevisedChannelLifetime, _channelLifetimeMs,
+                        _client.ChannelInstalledTicks, Environment.TickCount64);
+                    await Task.Delay(delay, ct).ConfigureAwait(false);
                     await _client.RenewSecureChannelAsync((uint)_channelLifetimeMs, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     Interlocked.Increment(ref _channelKeepAliveCount);
                     ChannelRenewed?.Invoke();
-                    nextRenew = Environment.TickCount64 + renewInterval;
+                    continue;
                 }
-                if (_sessionIdleThresholdMs > 0 && _client.IdleMilliseconds >= _sessionIdleThresholdMs)
+
+                await Task.Delay((int)Math.Max(1, _sessionIdleThresholdMs - _client.IdleMilliseconds), ct).ConfigureAwait(false);
+                if (_client.IdleMilliseconds >= _sessionIdleThresholdMs)
                 {
                     var results = await _client.ReadAsync(SessionKeepAliveNode, AttributeId.Value, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();

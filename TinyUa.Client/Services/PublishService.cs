@@ -228,6 +228,7 @@ namespace TinyUa.Client.Services
             var response = new PublishResponse();
             response.ResponseHeader = ResponseHeader.Decode(decoder);
             response.Parameters = PublishResult.Decode(decoder);
+            decoder.SkipDiagnosticInfos();
             return response;
         }
     }

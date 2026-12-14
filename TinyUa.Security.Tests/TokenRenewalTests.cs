@@ -1,5 +1,6 @@
 using TinyUa.Core.Binary;
 using TinyUa.Core.Security;
+using TinyUa.Core.Security.Certificates;
 using TinyUa.Core.Types;
 using TinyUa.Transport;
 
@@ -46,6 +47,28 @@ public class TokenRenewalTests
         // The server keeps using token 1 until it sees the client's first token-2 message.
         Assert.NotNull(Deliver(server, client));
         Assert.Equal(2u, client.SecurityToken.TokenId);
+    }
+
+    [Fact]
+    public void IdleBetweenTwoRenewalsStillAcceptsPreviousGenerationUntilFirstNewReply()
+    {
+        var pair = CertificateGenerator.CreateSelfSigned("RenewalTest", "urn:tinyua:renewal");
+        using var key = pair.PrivateKey;
+        using var cert = pair.Certificate;
+        using var a = SecurityPolicyFactory.Create("Basic256Sha256", cert, cert, MessageSecurityMode.SignAndEncrypt);
+        using var b = SecurityPolicyFactory.Create("Basic256Sha256", cert, cert, MessageSecurityMode.SignAndEncrypt);
+        var client = new SecureConnection(a);
+        var server = new SecureConnection(b);
+        var now = DateTime.UtcNow;
+        var nonces = Enumerable.Range(0, 6).Select(_ => System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToArray();
+        client.SetChannel(Token(1, now), SecurityTokenRequestType.Issue, nonces[0], nonces[1]);
+        client.InstallRenewedToken(Token(2, now), nonces[2], nonces[3]);
+        client.InstallRenewedToken(Token(3, now), nonces[4], nonces[5]);
+        server.SetChannel(Token(2, now), SecurityTokenRequestType.Issue, nonces[3], nonces[2]);
+        Assert.NotNull(Deliver(server, client));
+        server.InstallRenewedToken(Token(3, now), nonces[5], nonces[4]);
+        Assert.NotNull(Deliver(server, client));
+        Assert.Equal(0u, client.PrevSecurityToken.TokenId);
     }
 
     [Fact]

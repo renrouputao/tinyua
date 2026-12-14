@@ -1,4 +1,5 @@
 using System;
+using System.Xml;
 using TinyUa.Core.Binary;
 using TinyUa.Core.Types;
 
@@ -49,6 +50,7 @@ namespace TinyUa.Core.Binary
             }
 
             byte encodingByte = (byte)nodeId.NodeIdType;
+            ushort namespaceIndex = hasNamespaceUri ? (ushort)0 : nodeId.NamespaceIndex;
             if (hasNamespaceUri) encodingByte |= 0x80;
             if (hasServerIndex) encodingByte |= 0x40;
             encoder.WriteByte(encodingByte);
@@ -59,23 +61,23 @@ namespace TinyUa.Core.Binary
                     encoder.WriteByte((byte)nodeId.GetNumericId());
                     break;
                 case NodeIdType.FourByte:
-                    encoder.WriteByte((byte)nodeId.NamespaceIndex);
+                    encoder.WriteByte((byte)namespaceIndex);
                     encoder.WriteUInt16((ushort)nodeId.GetNumericId());
                     break;
                 case NodeIdType.Numeric:
-                    encoder.WriteUInt16(nodeId.NamespaceIndex);
+                    encoder.WriteUInt16(namespaceIndex);
                     encoder.WriteUInt32(nodeId.GetNumericId());
                     break;
                 case NodeIdType.String:
-                    encoder.WriteUInt16(nodeId.NamespaceIndex);
+                    encoder.WriteUInt16(namespaceIndex);
                     encoder.WriteString((string?)nodeId.Identifier ?? "");
                     break;
                 case NodeIdType.ByteString:
-                    encoder.WriteUInt16(nodeId.NamespaceIndex);
+                    encoder.WriteUInt16(namespaceIndex);
                     nodeId.EncodeByteString(encoder);
                     break;
                 case NodeIdType.Guid:
-                    encoder.WriteUInt16(nodeId.NamespaceIndex);
+                    encoder.WriteUInt16(namespaceIndex);
                     encoder.WriteGuid((Guid)nodeId.Identifier!);
                     break;
                 default:
@@ -271,6 +273,9 @@ namespace TinyUa.Core.Binary
                 case VariantType.ByteString:
                     encoder.WriteByteString((byte[]?)variant.Value);
                     break;
+                case VariantType.XmlElement:
+                    encoder.WriteString(((XmlElement?)variant.Value)?.OuterXml);
+                    break;
                 case VariantType.NodeId:
                 case VariantType.ExpandedNodeId:
                     NodeIdCodec.Encode(encoder, (NodeId)variant.Value!);
@@ -302,6 +307,13 @@ namespace TinyUa.Core.Binary
             var length = array.Length;
 
             encoder.WriteInt32(length);
+
+            if (BitConverter.IsLittleEndian && variant.VariantType is >= VariantType.SByte and <= VariantType.Double
+                && Variant.GuessScalarType(array.GetType().GetElementType()!) == variant.VariantType)
+            {
+                encoder.WritePrimitiveArray(array);
+                return;
+            }
 
             // Typed fast paths: avoid per-element boxing (Array.GetValue) and a temporary
             // Variant allocation per element. Guarded on the declared VariantType matching the
@@ -344,6 +356,9 @@ namespace TinyUa.Core.Binary
                     return;
                 case VariantType.String when array is string?[] astr:
                     foreach (var v in astr) encoder.WriteString(v);
+                    return;
+                case VariantType.XmlElement when array is XmlElement?[] xml:
+                    foreach (var element in xml) encoder.WriteString(element?.OuterXml);
                     return;
                 case VariantType.DateTime when array is DateTime[] adt:
                     foreach (var v in adt) encoder.WriteDateTime(v);
@@ -416,7 +431,7 @@ namespace TinyUa.Core.Binary
                 ValidateDimensions(dimensions, ((Array)value).Length);
             }
 
-            return new Variant(value, type) { Dimensions = dimensions, IsArray = isArray };
+            return Variant.FromDecoded(value, type, isArray, dimensions);
         }
 
         private static void ValidateDimensions(int[] dimensions, int length)
@@ -431,6 +446,17 @@ namespace TinyUa.Core.Binary
                 product *= dimension;
             }
             if (product != length) throw new UaException(0x80070000, "Variant dimensions do not match array length.");
+        }
+
+        private static XmlElement? DecodeXmlElement(BinaryDecoder decoder)
+        {
+            var text = decoder.ReadString();
+            if (string.IsNullOrEmpty(text)) return null;
+            var doc = new XmlDocument { PreserveWhitespace = true, XmlResolver = null };
+            using var input = new System.IO.StringReader(text);
+            using var reader = XmlReader.Create(input, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            doc.Load(reader);
+            return doc.DocumentElement;
         }
 
         private static object DecodeScalarValue(BinaryDecoder decoder, VariantType type)
@@ -452,6 +478,7 @@ namespace TinyUa.Core.Binary
                 VariantType.DateTime => decoder.ReadDateTime(),
                 VariantType.Guid => decoder.ReadGuid(),
                 VariantType.ByteString => decoder.ReadByteString()!,
+                VariantType.XmlElement => DecodeXmlElement(decoder)!,
                 VariantType.NodeId => NodeIdCodec.Decode(decoder),
                 VariantType.ExpandedNodeId => ExpandedNodeIdCodec.Decode(decoder),
                 VariantType.StatusCode => new StatusCode(decoder.ReadUInt32()),
@@ -545,6 +572,7 @@ namespace TinyUa.Core.Binary
                 VariantType.DateTime => typeof(DateTime),
                 VariantType.Guid => typeof(Guid),
                 VariantType.ByteString => typeof(byte[]),
+                VariantType.XmlElement => typeof(XmlElement),
                 VariantType.NodeId => typeof(NodeId),
                 VariantType.ExpandedNodeId => typeof(ExpandedNodeId),
                 VariantType.StatusCode => typeof(StatusCode),
@@ -641,12 +669,7 @@ namespace TinyUa.Core.Binary
                 encoder.WriteByte(0);
                 return;
             }
-            byte encoding = 0;
-            if (text.Locale != null) encoding |= 0x01;
-            if (text.Text != null) encoding |= 0x02;
-            encoder.WriteByte(encoding);
-            if (text.Locale != null) encoder.WriteString(text.Locale);
-            if (text.Text != null) encoder.WriteString(text.Text);
+            text.Encode(encoder);
         }
 
         /// <summary>
@@ -656,11 +679,7 @@ namespace TinyUa.Core.Binary
         /// <returns>The decoded <see cref="LocalizedText"/>.</returns>
         public static LocalizedText? Decode(BinaryDecoder decoder)
         {
-            var encoding = decoder.ReadByte();
-            var text = new LocalizedText();
-            if ((encoding & 0x01) != 0) text.Locale = decoder.ReadString();
-            if ((encoding & 0x02) != 0) text.Text = decoder.ReadString();
-            return text;
+            return LocalizedText.Decode(decoder);
         }
     }
 }

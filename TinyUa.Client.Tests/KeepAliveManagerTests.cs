@@ -4,6 +4,14 @@ namespace TinyUa.Client.Tests;
 
 public class KeepAliveManagerTests
 {
+    [Fact]
+    public void RenewalUsesNewestRevisedLifetimeAndTimeAlreadySpentInHandshake()
+    {
+        Assert.Equal(43000, KeepAliveManager.RenewalDelay(60000, 60000, 1000, 3000));
+        Assert.Equal(14000, KeepAliveManager.RenewalDelay(20000, 60000, 46000, 47000));
+        Assert.Equal(1, KeepAliveManager.RenewalDelay(20000, 60000, 46000, 66000));
+    }
+
     [Theory]
     // Negative configured value disables the session keep-alive heartbeat.
     [InlineData(3600000, -1, 0)]

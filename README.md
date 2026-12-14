@@ -125,6 +125,10 @@ Console.WriteLine(result?.StatusCode.IsGood == true
     : $"Failed: {result?.StatusCode.GetStatusText() ?? "no result"}");
 ```
 
+Use `WriteValueCheckedAsync(nodeId, value)` when a write must return a Good node
+status. It raises `UaOperationException` on rejection or a missing result, even in
+`ErrorMode.ReturnNull`. The original `WriteValueAsync` ignores node status.
+
 ```csharp
 using TinyUa.Client;
 using TinyUa.Core.Security;
@@ -293,7 +297,7 @@ client.StateChanged += state => Console.WriteLine($"state={state}");
 client.ReconnectBackoff += (attempt, delayMs) =>
     Console.WriteLine($"reconnect attempt={attempt}, retry in {delayMs} ms");
 client.SubscriptionsRecovered += lossless =>
-    Console.WriteLine(lossless ? "subscriptions recovered losslessly" : "subscriptions rebuilt; data may be missing");
+    Console.WriteLine(lossless ? "subscriptions recovered losslessly" : "subscription history may be incomplete");
 
 await client.RunAsync();
 ```
@@ -301,6 +305,20 @@ await client.RunAsync();
 `StateChanged` is emitted only when the state actually changes. Concurrent socket and request
 failure signals share one reconnect operation and do not produce duplicate
 `Reconnecting` state notifications.
+
+`MaxRepublishConcurrency` defaults to 8. It limits concurrent subscription recovery
+requests per session. The fluent equivalent is `WithMaxRepublishConcurrency(8)`.
+Set it to 1 for serial recovery. Each subscription delivers replayed notifications
+in sequence through its own ordered worker. `MaxPublishRequests` controls live publishing.
+
+With the default `Wait` policy, a sequence gap first triggers a check of queued
+notifications and the server's retransmission list. When history is unavailable,
+`Subscription.OnPublishError` reports `BadMessageNotAvailable`. At the end of the
+burst the worker reads current values for handles still missing an update, in batches
+of up to 500. `Subscription.RefreshedItemCount` counts the resulting callbacks.
+Read samples can restore the latest state only. A known loss of history keeps
+`SubscriptionsRecovered` false for that subscription generation. Intentional
+dispatch drops are counted separately by `DroppedNotificationMessages`.
 
 Concurrent `RunAsync` callers wait for the same handshake. Cancelling a secondary wait does
 not cancel the owner. Cancellation also reaches service calls and reconnect I/O; `StopAsync`
@@ -360,7 +378,7 @@ var options = new UaClientOptions
     SessionKeepAliveIntervalMs = 0, // 0 = automatic idle heartbeat; negative = disabled
     ChannelLifetime = 3600000,    // secure channel lifetime in ms
     WarmupOnConnect = true,       // warm up the Read codec path after connecting
-    MaxMessageSize = 0,           // no advertised receive limit; internal safety caps still apply
+    MaxMessageSize = 0,           // advertise the default 64 MiB / 1024-chunk receive limits
 
     Security = new SecurityOptions
     {
@@ -390,6 +408,7 @@ var options = new UaClientOptions
     ReconnectMaxDelayMs = 30000,     // cap at 30s (exponential backoff)
 
     MaxPublishRequests = 2,          // finite session-level Publish credit window
+    MaxRepublishConcurrency = 8,     // concurrent replay and gap-repair requests
     SubscriptionDispatch = new SubscriptionDispatchOptions
     {
         QueueCapacity = 64,

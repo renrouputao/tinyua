@@ -20,7 +20,30 @@ namespace TinyUa.Transport
         internal Header MessageHeader { get; set; } = null!;
         internal ISecurityHeader SecurityHeader { get; set; } = null!;
         internal SequenceHeader SequenceHeader { get; set; } = new SequenceHeader();
-        internal byte[] Body { get; set; } = Array.Empty<byte>();
+        // Outbound segments borrow the encoder until the asynchronous send completes.
+        // Inbound intermediate segments own a lease until reassembly or channel close.
+        internal ArraySegment<byte> Body { get; private set; } = ArraySegment<byte>.Empty;
+        private BufferLease? _bodyLease;
+
+        internal void ReleaseBody()
+        {
+            _bodyLease?.Dispose();
+            _bodyLease = null;
+        }
+
+        private void CaptureBody(BinaryDecoder decoder, bool poolIntermediate)
+        {
+            if (!poolIntermediate || MessageHeader.ChunkType != ChunkType.Intermediate)
+            {
+                Body = decoder.GetRemainingBytes();
+                return;
+            }
+            var bytes = decoder.ReadRemainingSpan();
+            _bodyLease = BufferLease.Rent(bytes.Length, BufferSensitivity.Sensitive);
+            _bodyLease.Length = bytes.Length;
+            bytes.CopyTo(_bodyLease.Span);
+            Body = _bodyLease.Segment;
+        }
         internal ICryptography Cryptography { get; }
 
         internal MessageChunk(ICryptography cryptography)
@@ -98,7 +121,7 @@ namespace TinyUa.Transport
         /// pipeline, shared by chunk parsing and the client receive loop. The plaintext is
         /// processed via spans over the decrypted buffer — no signature/unpadded copies.
         /// </summary>
-        internal static void DecryptInto(MessageChunk chunk, BinaryDecoder decoder)
+        internal static void DecryptInto(MessageChunk chunk, BinaryDecoder decoder, bool poolIntermediate = false)
         {
             if (decoder.Remaining <= 0)
                 return;
@@ -108,7 +131,7 @@ namespace TinyUa.Transport
             {
                 // Unsecured (None policy / not yet keyed): sequence header + body in the clear.
                 chunk.SequenceHeader = SequenceHeader.Decode(decoder);
-                chunk.Body = decoder.GetRemainingBytes();
+                chunk.CaptureBody(decoder, poolIntermediate);
                 return;
             }
 
@@ -133,7 +156,7 @@ namespace TinyUa.Transport
                 int padSize = crypto.GetPaddingSize(plaintext);
                 var bodyDecoder = new BinaryDecoder(decrypted, 0, plaintext.Length - padSize);
                 chunk.SequenceHeader = SequenceHeader.Decode(bodyDecoder);
-                chunk.Body = bodyDecoder.GetRemainingBytes();
+                chunk.CaptureBody(bodyDecoder, poolIntermediate);
             }
             finally { CryptographicOperations.ZeroMemory(decrypted); }
         }
@@ -155,7 +178,7 @@ namespace TinyUa.Transport
                 && SecurityHeader is SymmetricAlgorithmHeader sym)
             {
 
-                int totalSize = 24 + Body.Length;
+                int totalSize = 24 + Body.Count;
                 var result = BufferLease.Rent(totalSize);
                 var bytes = result.Array;
 
@@ -165,7 +188,7 @@ namespace TinyUa.Transport
                 bytes[2] = mt[2];
                 bytes[3] = MessageHeader.ChunkType;
 
-                int bodySize = 12 + Body.Length;
+                int bodySize = 12 + Body.Count;
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), (uint)(bodySize + 12));
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), MessageHeader.ChannelId);
 
@@ -174,8 +197,8 @@ namespace TinyUa.Transport
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16), SequenceHeader.SequenceNumber);
                 BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), SequenceHeader.RequestId);
 
-                if (Body.Length > 0)
-                    Buffer.BlockCopy(Body, 0, bytes, 24, Body.Length);
+                if (Body.Count > 0)
+                    Body.AsSpan().CopyTo(bytes.AsSpan(24));
 
                 MessageHeader.BodySize = bodySize;
                 result.Length = totalSize;
@@ -192,7 +215,7 @@ namespace TinyUa.Transport
                 var securityBytes = securityEncoder.GetBuffer();
 
                 SequenceHeader.Encode(bodyEncoder);
-                bodyEncoder.WriteBytes(Body);
+                bodyEncoder.WriteBytes(Body.Array!, Body.Offset, Body.Count);
                 int bodyLength = bodyEncoder.Length;
 
                 if (Cryptography.SignatureSize > 0 || Cryptography.PlainBlockSize > 1)
@@ -307,8 +330,6 @@ namespace TinyUa.Transport
             uint tokenId = 1)
         {
             messageType ??= MessageType.SecureMessage;
-            var chunks = new List<MessageChunk>();
-
             if (MessageType.Equals(messageType, MessageType.SecureOpen))
             {
                 var chunk = new MessageChunk(securityPolicy.AsymmetricCryptography)
@@ -320,7 +341,7 @@ namespace TinyUa.Transport
                         SenderCertificate = securityPolicy.SenderCertificate,
                         ReceiverCertificateThumbprint = securityPolicy.ReceiverThumbprint
                     },
-                    Body = SegmentToArray(body)
+                    Body = body
                 };
                 chunk.MessageHeader.ChannelId = channelId;
                 chunk.SequenceHeader.RequestId = requestId;
@@ -335,53 +356,28 @@ namespace TinyUa.Transport
             var maxSize = MaxBodySize(crypto, Math.Max(maxChunkSize, 8192));
             if (maxSize <= 0) maxSize = MaxBodySize(crypto, 8192);
 
-            if (body.Count <= maxSize)
+            var chunks = new List<MessageChunk>(body.Count == 0 ? 1 : 1 + (body.Count - 1) / maxSize);
+            for (int offset = 0; ; )
             {
-                var chunk = new MessageChunk(securityPolicy, SegmentToArray(body), messageType, ChunkType.Single);
+                int size = Math.Min(body.Count - offset, maxSize);
+                bool last = offset + size == body.Count;
+                var chunk = new MessageChunk(securityPolicy, null, messageType,
+                    last ? ChunkType.Single : ChunkType.Intermediate)
+                {
+                    Body = body.Slice(offset, size)
+                };
                 ((SymmetricAlgorithmHeader)chunk.SecurityHeader).TokenId = tokenId;
                 chunk.MessageHeader.ChannelId = channelId;
                 chunk.SequenceHeader.RequestId = requestId;
                 chunks.Add(chunk);
-                return chunks;
+                if (last) return chunks;
+                offset += size;
             }
-
-            for (int offset = 0; offset < body.Count; offset += maxSize)
-            {
-                var remaining = body.Count - offset;
-                var chunkSize = Math.Min(remaining, maxSize);
-                var chunkBody = new byte[chunkSize];
-                Buffer.BlockCopy(body.Array!, body.Offset + offset, chunkBody, 0, chunkSize);
-
-                var isLast = offset + maxSize >= body.Count;
-                var chunkType = isLast ? ChunkType.Single : ChunkType.Intermediate;
-
-                var chunk = new MessageChunk(securityPolicy, chunkBody, messageType, chunkType);
-                ((SymmetricAlgorithmHeader)chunk.SecurityHeader).TokenId = tokenId;
-                chunk.MessageHeader.ChannelId = channelId;
-                chunk.SequenceHeader.RequestId = requestId;
-                chunks.Add(chunk);
-            }
-
-            return chunks;
-        }
-
-        /// <summary>
-        /// Returns the segment contents as an array, sharing the underlying array when the segment
-        /// covers it entirely. Callers consume the result synchronously (before any pooled buffer
-        /// backing the segment is reused), so sharing is safe.
-        /// </summary>
-        private static byte[] SegmentToArray(ArraySegment<byte> segment)
-        {
-            if (segment.Array == null || segment.Count == 0) return Array.Empty<byte>();
-            if (segment.Offset == 0 && segment.Count == segment.Array.Length) return segment.Array;
-            var copy = new byte[segment.Count];
-            Buffer.BlockCopy(segment.Array, segment.Offset, copy, 0, segment.Count);
-            return copy;
         }
 
         public override string ToString()
         {
-            return $"MessageChunk({MessageHeader}, {SequenceHeader}, {Body.Length} bytes)";
+            return $"MessageChunk({MessageHeader}, {SequenceHeader}, {Body.Count} bytes)";
         }
 
         internal static byte[] EncodeHeaderToBytes(Header header)
@@ -409,43 +405,36 @@ namespace TinyUa.Transport
 
     internal class Message
     {
-        private readonly List<MessageChunk> _chunks;
-        private byte[]? _body;
+        private readonly int _count;
+        internal byte[] MessageType { get; }
+        internal uint RequestId => SequenceHeader.RequestId;
+        internal SequenceHeader SequenceHeader { get; }
+        internal ISecurityHeader SecurityHeader { get; }
+        internal byte[] Body { get; }
 
-        internal Message(List<MessageChunk> chunks)
+        internal Message(List<MessageChunk> chunks, int totalSize)
         {
-            _chunks = chunks ?? new List<MessageChunk>();
-        }
-
-        internal byte[]? MessageType => _chunks.Count > 0 ? _chunks[0].MessageHeader.MessageType : null;
-        internal uint RequestId => _chunks.Count > 0 ? _chunks[0].SequenceHeader.RequestId : 0;
-        internal SequenceHeader? SequenceHeader => _chunks.Count > 0 ? _chunks[0].SequenceHeader : null;
-        internal ISecurityHeader? SecurityHeader => _chunks.Count > 0 ? _chunks[0].SecurityHeader : null;
-
-        internal byte[] Body => _body ??= BuildBody();
-
-        private byte[] BuildBody()
-        {
-            if (_chunks.Count == 1)
-                return _chunks[0].Body;
-
-            var totalSize = 0;
-            foreach (var chunk in _chunks)
-                totalSize += chunk.Body.Length;
-
-            var body = new byte[totalSize];
-            var offset = 0;
-            foreach (var chunk in _chunks)
+            var first = chunks[0];
+            _count = chunks.Count;
+            MessageType = first.MessageHeader.MessageType;
+            SequenceHeader = first.SequenceHeader;
+            SecurityHeader = first.SecurityHeader;
+            // The final chunk owns an exact array. Intermediate data never escapes the receive loop.
+            if (_count == 1)
             {
-                Buffer.BlockCopy(chunk.Body, 0, body, offset, chunk.Body.Length);
-                offset += chunk.Body.Length;
+                Body = first.Body.Array!;
+                return;
             }
-            return body;
+
+            Body = GC.AllocateUninitializedArray<byte>(totalSize);
+            int offset = 0;
+            foreach (var chunk in chunks)
+            {
+                chunk.Body.AsSpan().CopyTo(Body.AsSpan(offset));
+                offset += chunk.Body.Count;
+            }
         }
 
-        public override string ToString()
-        {
-            return $"Message(Chunks={_chunks.Count}, RequestId={RequestId})";
-        }
+        public override string ToString() => $"Message(Chunks={_count}, RequestId={RequestId})";
     }
 }

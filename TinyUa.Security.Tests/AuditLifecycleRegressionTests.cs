@@ -34,6 +34,128 @@ public class AuditLifecycleRegressionTests
     };
 
     [Fact]
+    public async Task BuilderResetsModeAndCheckedWritePreservesServerStatus()
+    {
+        await using var client = await UaClient.ConnectTo(_server.EndpointUrl)
+            .WithSecurity("Basic256Sha256").WithSecurity("None").WithoutReconnect().BuildAndRunAsync();
+        Assert.Equal(MessageSecurityMode.None, client.Options.Security.Mode);
+        var expected = await client.WriteAsync("i=2259", 0);
+        Assert.True(expected!.StatusCode.IsBad);
+        var failure = await Assert.ThrowsAsync<UaOperationException>(() => client.WriteValueCheckedAsync("i=2259", 0));
+        Assert.Equal(expected.StatusCode.Value, Assert.IsType<UaException>(failure.InnerException).StatusCode);
+        Assert.Contains(expected.StatusCode.GetStatusText(), failure.Message);
+        await client.WriteValueAsync("i=2259", 0);
+    }
+
+    [Fact]
+    public async Task ReadInsideReconnectingEventCannotStopRecoveredPublishOrKeepAlive()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        var options = Options();
+        options.Timeout = 1000;
+        options.ReconnectMaxRetries = 2;
+        await using var client = new UaClient(proxy.Url, options);
+        await client.RunAsync();
+        var sample = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (sub, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => sample.TrySetResult(), 3000);
+        var recovered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SubscriptionsRecovered += ok => recovered.TrySetResult(ok);
+        Task<ReadResult?>? concurrent = null;
+        using var completed = new ManualResetEventSlim();
+        client.SubscriptionsRecovered += _ => completed.Set();
+        client.StateChanged += state =>
+        {
+            if (state != ClientState.Reconnecting) return;
+            concurrent = Task.Run(() => client.ReadAsync(new NodeId(2259u)));
+            completed.Wait(TimeSpan.FromSeconds(3));
+        };
+        proxy.StallResponse = 7;
+        var read = client.ReadAsync(new NodeId(2259u));
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        proxy.StallResponse = int.MaxValue;
+        await Assert.ThrowsAsync<UaConnectionException>(() => read);
+        proxy.ResumeResponse.TrySetResult();
+        Assert.True(await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True((await concurrent!)!.StatusCode.IsGood);
+        Assert.True(sub.IsPublishing);
+        Assert.NotNull(typeof(UaClient).GetField("_keepAliveManager", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client));
+        await sample.Task.WaitAsync(TimeSpan.FromSeconds(8));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelledCreatorLeavesOnlyClaimedSubscriptionsOnServer(bool hasWaiter)
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, 5);
+        await using var client = new UaClient(proxy.Url, Options());
+        await client.RunAsync();
+        var session = client.SessionId!.ToString();
+        using var cancel = new CancellationTokenSource();
+        var creator = client.CreateSubscriptionAsync(200, cancel.Token);
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(1, _server.CountSubscriptions(session));
+        var waiter = hasWaiter ? client.CreateSubscriptionAsync(200) : null;
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creator);
+        proxy.ResumeResponse.TrySetResult();
+        if (waiter != null)
+        {
+            var sub = await waiter.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Same(sub, await client.CreateSubscriptionAsync(200));
+            Assert.Equal(1, _server.CountSubscriptions(session));
+            await client.DeleteSubscriptionAsync(sub);
+        }
+        using var deadline = new CancellationTokenSource(3000);
+        while (_server.CountSubscriptions(session) != 0) await Task.Delay(10, deadline.Token);
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task CancelledDeleteFinishesWithoutReusingDeadSubscription()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        await using var client = new UaClient(proxy.Url, Options());
+        await client.RunAsync();
+        var sub = await client.CreateSubscriptionAsync(3000);
+        proxy.StallResponse = 6;
+        using var cancel = new CancellationTokenSource();
+        var deletion = client.DeleteSubscriptionAsync(sub, cancel.Token);
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => deletion);
+        Assert.False(sub.CanReuse);
+        Assert.False(sub.IsPublishing);
+        proxy.ResumeResponse.TrySetResult();
+        using var deadline = new CancellationTokenSource(3000);
+        while (!sub.IsSubscriptionDisposed) await Task.Delay(10, deadline.Token);
+        Assert.Equal(0, _server.CountSubscriptions(client.SessionId!.ToString()));
+        var next = await client.CreateSubscriptionAsync(3000);
+        Assert.NotSame(sub, next);
+        Assert.True(next.IsPublishing);
+    }
+
+    [Fact]
+    public async Task PublishWindowShrinksOnOverloadAndContinuesAfterNormalReply()
+    {
+        var options = Options();
+        options.MaxPublishRequests = 21;
+        int faults = 0;
+        var log = new DelegateLogger((_, ex, _) =>
+        {
+            if (ex is UaException { StatusCode: Opc.Ua.StatusCodes.BadTooManyPublishRequests })
+                Interlocked.Increment(ref faults);
+        }, LogLevel.Warning);
+        await using var client = new UaClient(_server.EndpointUrl, options, log);
+        await client.RunAsync();
+        var sub = await client.CreateSubscriptionAsync(1500);
+        using var deadline = new CancellationTokenSource(7000);
+        while (sub.PublishCount == 0 || Volatile.Read(ref faults) == 0) await Task.Delay(10, deadline.Token);
+        Assert.Equal(1, Volatile.Read(ref faults));
+        Assert.True(sub.IsPublishing);
+    }
+
+    [Fact]
     public async Task WarmupDisconnectCannotCompleteTheHandshake()
     {
         await using var proxy = new UaFaultProxy(_server.EndpointUrl, 5, closeAtFault: true);

@@ -285,11 +285,17 @@ class Program
                 Console.WriteLine($"  (c) [{i}] NodeId={batch[i].NodeId,-10} StatusCode={batch[i].StatusCode}");
         }
 
-        // (d) WriteValueAsync<T> helper — fire-and-forget style (await still required)
-        //     Note: writing to a server's read-only node returns BadUserAccessDenied,
-        //     the round-trip itself is what's being demonstrated.
-        await client.WriteValueAsync("i=2258", DateTime.UtcNow);
-        Console.WriteLine($"  (d) WriteValueAsync<T>       completed (status ignored)");
+        // (d) The reference server exposes this clock as a read-only node.
+        try
+        {
+            await client.WriteValueCheckedAsync("i=2258", DateTime.UtcNow);
+            Console.WriteLine("  (d) Checked write succeeded");
+        }
+        catch (UaOperationException ex) when (ex.InnerException is TinyUa.Core.Types.UaException
+            { StatusCode: 0x803B0000 or 0x801F0000 or 0x80730000 })
+        {
+            Console.WriteLine($"  (d) Server declined the clock write. {ex.Message}");
+        }
         Console.WriteLine();
     }
 

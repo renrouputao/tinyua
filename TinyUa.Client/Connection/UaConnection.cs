@@ -40,6 +40,7 @@ namespace TinyUa.Client.Connection
         internal NodeId? AuthenticationToken => _authenticationToken;
         internal string? UserTokenPolicyId { get; set; }
         internal uint RevisedChannelLifetime => _socket?.RevisedChannelLifetime ?? 3600000;
+        internal long ChannelInstalledTicks => _socket?.ChannelInstalledTicks ?? 0;
 
         internal bool IsAlive => _socket?.IsAlive ?? false;
 

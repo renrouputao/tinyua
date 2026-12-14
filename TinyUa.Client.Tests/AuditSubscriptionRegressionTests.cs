@@ -21,6 +21,14 @@ public class AuditSubscriptionRegressionTests
     }
 
     [Fact]
+    public async Task CheckedWriteRejectsMissingResultInReturnNullMode()
+    {
+        await using var client = new UaClient(new UaClientOptions { ErrorMode = ErrorMode.ReturnNull });
+        Assert.Null(await client.WriteAsync("i=2259", 0));
+        await Assert.ThrowsAsync<UaOperationException>(() => client.WriteValueCheckedAsync(new NodeId(2259u), 0));
+    }
+
+    [Fact]
     public void KeepAliveDoesNotAdvanceOrAcknowledgeDataSequence()
     {
         using var sub = NewSubscription();

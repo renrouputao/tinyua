@@ -21,6 +21,51 @@ public class VariantArrayCodecTests
     }
 
     [Fact]
+    public void MatrixEncodingAvoidsPerElementAllocationAndPreservesConversions()
+    {
+        var source = new int[100, 100];
+        source[99, 99] = 42;
+        var value = new Variant(source);
+        using var encoder = new BinaryEncoder(65536);
+        VariantCodec.Encode(encoder, value);
+        encoder.Reset();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        VariantCodec.Encode(encoder, value);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (BitConverter.IsLittleEndian) Assert.InRange(allocated, 0, 1024);
+        var decoded = VariantCodec.Decode(new BinaryDecoder(encoder.ToByteArray()));
+        Assert.Equal(new[] { 100, 100 }, decoded.Dimensions);
+        Assert.Equal(42, Assert.IsType<int[]>(decoded.Value)[9999]);
+        var converted = RoundTrip(new Variant(new int[,] { { 3, -4 } }, VariantType.Double));
+        Assert.Equal(new double[] { 3, -4 }, Assert.IsType<double[]>(converted.Value));
+    }
+
+    [Fact]
+    public void LocalizedTextCodecAndValueAgreeOnEmptyFields()
+    {
+        var value = new LocalizedText("", "");
+        using var direct = new BinaryEncoder();
+        using var codec = new BinaryEncoder();
+        value.Encode(direct);
+        LocalizedTextCodec.Encode(codec, value);
+        Assert.Equal(new byte[] { 0 }, direct.ToByteArray());
+        Assert.Equal(direct.ToByteArray(), codec.ToByteArray());
+    }
+
+    [Fact]
+    public void LongUtf8StringsFitActualEncodedSize()
+    {
+        using var encoder = new BinaryEncoder(4096);
+        foreach (var value in new[] { new string('a', 200000), new string('测', 70000) + "🌍" })
+        {
+            encoder.Reset();
+            encoder.WriteString(value);
+            Assert.Equal(value, new BinaryDecoder(encoder.ToByteArray()).ReadString());
+            Assert.True(encoder.Capacity <= 262144);
+        }
+    }
+
+    [Fact]
     public void StringArray_RoundTrips_WithoutCorruption()
     {
         // The exact shape of Server_NamespaceArray (i=2255).

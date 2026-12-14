@@ -61,7 +61,7 @@ namespace TinyUa.Client.Subscriptions
 
     /// <summary>
     /// Represents a single item being monitored within a subscription.
-    /// Tracks the item's identifier, node, sampling configuration, and the latest received value.
+    /// Tracks the item's identifier, node, sampling configuration and refresh ordering.
     /// </summary>
     public class MonitoredItem
     {
@@ -71,10 +71,14 @@ namespace TinyUa.Client.Subscriptions
         internal uint ClientHandle { get; set; }
         internal NodeId NodeId { get; set; } = new NodeId();
         internal double SamplingInterval { get; set; }
-        internal object? LastValue { get; set; }
-        internal StatusCode LastStatus { get; set; } = new StatusCode();
         internal DataChangeHandler? OnDataChange { get; set; }
         internal DataChangeHandlerEx? OnDataChangeEx { get; set; }
+        // Keep only fixed-size scalar samples for exact deduplication at a Read boundary.
+        // Arrays, strings and other variable-sized payloads must not stay rooted here.
+        internal DateTime? LastSourceTime;
+        internal StatusCode LastSampleStatus;
+        internal object? LastScalar;
+        internal bool FromRefresh;
     }
 
     /// <summary>
@@ -98,11 +102,12 @@ namespace TinyUa.Client.Subscriptions
         private int _dispatchStopped;
         private int _generation;
         private int _deleteSent;
+        private volatile bool _deleting;
         private NodeId? _sessionId;
         // A DropNewest acknowledgement may run ahead of the ordered callback worker.
         private uint _lastDeliveredSequence;
         private volatile uint _failedSequence;
-        internal bool HasNotificationGap => _failedSequence != 0;
+        internal bool HasNotificationGap => _failedSequence != 0 || _historyLost;
         internal uint NextRepublishSequence
         {
             get
@@ -111,7 +116,9 @@ namespace TinyUa.Client.Subscriptions
                 {
                     if (_failedSequence != 0 && IsNewer(_failedSequence, _lastDeliveredSequence))
                         return _failedSequence;
-                    return _lastSequenceNumber == uint.MaxValue ? 1 : _lastSequenceNumber + 1;
+                    uint latest = _lastDeliveredSequence != 0 && IsNewer(_lastDeliveredSequence, _lastSequenceNumber)
+                        ? _lastDeliveredSequence : _lastSequenceNumber;
+                    return NextSequence(latest);
                 }
             }
         }
@@ -138,7 +145,8 @@ namespace TinyUa.Client.Subscriptions
 
         internal event Action? OnKeepAlive;
 
-        /// <summary>Raised if a notification cannot be decoded or processed.</summary>
+        /// <summary>Raised on decoding and refresh errors or missing history (BadMessageNotAvailable).
+        /// Refreshing current values cannot restore intermediate changes from lost history.</summary>
         public event Action<Exception>? OnPublishError;
 
         internal int PublishCount => _publishCount;
@@ -153,6 +161,7 @@ namespace TinyUa.Client.Subscriptions
 
         internal bool IsPublishing => _running;
         internal bool IsSubscriptionDisposed => Volatile.Read(ref _isDisposed) != 0;
+        internal bool CanReuse => !_deleting && !IsSubscriptionDisposed;
 
         internal Subscription(SubscriptionRouter router, uint subscriptionId,
             double publishingInterval, uint lifetimeCount, uint maxKeepAliveCount,
@@ -172,7 +181,8 @@ namespace TinyUa.Client.Subscriptions
             var capacity = Math.Max(1, _dispatchOptions.QueueCapacity);
             _dispatchQueue = Channel.CreateBounded<DispatchItem>(new BoundedChannelOptions(capacity)
             {
-                SingleReader = true,
+                // DropOldest may dequeue on the producer as well as on the dispatch worker.
+                SingleReader = _dispatchOptions.OverflowPolicy != NotificationOverflowPolicy.DropOldest,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait,
                 AllowSynchronousContinuations = false
@@ -192,7 +202,16 @@ namespace TinyUa.Client.Subscriptions
         /// </summary>
         internal async Task EnqueuePublishResponseAsync(PublishResponse response)
         {
-            await EnqueueDispatchAsync(new DispatchItem(response) { Generation = Volatile.Read(ref _generation) }).ConfigureAwait(false);
+            var item = new DispatchItem(response) { Generation = Volatile.Read(ref _generation) };
+            if (item.HasNotifications && _dispatchOptions.OverflowPolicy == NotificationOverflowPolicy.Wait)
+            {
+                lock (_lock)
+                {
+                    if (!CanReuse || item.Generation != _generation) return;
+                    _queuedNotifications.TryAdd(item.SequenceNumber, item);
+                }
+            }
+            await EnqueueDispatchAsync(item).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -200,10 +219,16 @@ namespace TinyUa.Client.Subscriptions
         /// after its sequence number and callback processing have finished. Reconnect therefore
         /// keeps the same acknowledgement and backpressure semantics as live publishing.
         /// </summary>
-        internal async Task EnqueueRepublishAsync(NotificationMessage message, CancellationToken cancellationToken = default)
+        internal Task EnqueueRepublishAsync(NotificationMessage message, CancellationToken cancellationToken = default)
         {
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            await EnqueueDispatchAsync(new DispatchItem(message, completion) { Generation = Volatile.Read(ref _generation) }, cancellationToken).ConfigureAwait(false);
+            return EnqueueRecoveryAsync(new DispatchItem(message, completion) { Generation = Volatile.Read(ref _generation) },
+                completion, cancellationToken);
+        }
+
+        private async Task EnqueueRecoveryAsync(DispatchItem item, TaskCompletionSource<bool> completion, CancellationToken cancellationToken)
+        {
+            await EnqueueDispatchAsync(item, cancellationToken).ConfigureAwait(false);
             try
             {
                 await completion.Task.WaitAsync(_dispatchCancellation.Token).WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -215,7 +240,10 @@ namespace TinyUa.Client.Subscriptions
 
         private async Task EnqueueDispatchAsync(DispatchItem item, CancellationToken cancellationToken = default)
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_dispatchCancellation.Token, cancellationToken);
+            using var linked = cancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(_dispatchCancellation.Token, cancellationToken)
+                : null;
+            var ct = linked?.Token ?? _dispatchCancellation.Token;
             if (IsSubscriptionDisposed || Volatile.Read(ref _dispatchStopped) != 0)
             {
                 item.Cancel();
@@ -224,7 +252,7 @@ namespace TinyUa.Client.Subscriptions
 
             try
             {
-                await _enqueueLock.WaitAsync(linked.Token).ConfigureAwait(false);
+                await _enqueueLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
                     if (IsSubscriptionDisposed || Volatile.Read(ref _dispatchStopped) != 0)
@@ -242,7 +270,7 @@ namespace TinyUa.Client.Subscriptions
                     switch (_dispatchOptions.OverflowPolicy)
                     {
                         case NotificationOverflowPolicy.Wait:
-                            await _dispatchQueue.Writer.WriteAsync(item, linked.Token).ConfigureAwait(false);
+                            await _dispatchQueue.Writer.WriteAsync(item, ct).ConfigureAwait(false);
                             Interlocked.Increment(ref _pendingNotificationMessages);
                             return;
 
@@ -299,9 +327,13 @@ namespace TinyUa.Client.Subscriptions
                         if (!IsSubscriptionDisposed && item.Generation == Volatile.Read(ref _generation))
                         {
                             if (item.PublishResponse != null)
-                                HandlePublishResponse(item.PublishResponse, item.Generation);
+                            {
+                                await DispatchLiveAsync(item).ConfigureAwait(false);
+                            }
                             else if (item.RepublishedMessage != null)
                                 ProcessNotification(item.RepublishedMessage, item.Generation);
+                            else
+                                await FinishRecoveryAsync(item).ConfigureAwait(false);
                         }
                         item.Complete();
                     }
@@ -335,7 +367,7 @@ namespace TinyUa.Client.Subscriptions
                 if (item.HasNotifications && item.Generation == _generation) Acknowledge(item.SequenceNumber);
             }
             _logger.LogWarning($"Subscription {SubscriptionId}: notification dispatch queue is full; dropped PublishResponse seq={item.SequenceNumber} ({_dispatchOptions.OverflowPolicy})");
-            if (item.RepublishedMessage != null)
+            if (item.PublishResponse == null)
                 item.Fail(new UaException(0x80050000, "Republished notification dropped by dispatch policy."));
         }
 
@@ -377,7 +409,7 @@ namespace TinyUa.Client.Subscriptions
         {
             lock (_lock)
             {
-                if (Volatile.Read(ref _isDisposed) != 0) return;
+                if (!CanReuse) return;
                 if (_running) return;
                 _running = true;
             }
@@ -419,16 +451,72 @@ namespace TinyUa.Client.Subscriptions
         private static readonly NodeId DataChangeType = new(811u);
         private static readonly NodeId StatusChangeType = new(820u);
 
+        private static uint NextSequence(uint sequence) => sequence == uint.MaxValue ? 1 : sequence + 1;
+
+        // Only the ordered worker fetches missing data. Queueing back to this same worker
+        // and awaiting dispatch would deadlock when the queue is full.
+        private async ValueTask FillGapAsync(PublishResponse response, int generation)
+        {
+            if (_router == null || _dispatchOptions.OverflowPolicy != NotificationOverflowPolicy.Wait ||
+                !response.ResponseHeader.ServiceResult.IsGood) return;
+            var publish = response.Parameters;
+            var current = publish.NotificationMessage.SequenceNumber;
+            if (current == 0) return;
+            for (int count = 0; count < 1000; count++)
+            {
+                uint missing;
+                NotificationMessage? message;
+                lock (_lock)
+                {
+                    if (generation != _generation || !_running || !ReferenceEquals(_sessionId, _router.SessionId)) return;
+                    missing = NextSequence(_lastDeliveredSequence);
+                    if (missing == current || !IsNewer(current, _lastDeliveredSequence)) return;
+                    message = QueuedMessage(missing);
+                    if (message == null && Array.IndexOf(publish.AvailableSequenceNumbers, missing) < 0)
+                    {
+                        // A hole can be followed by recoverable messages before the current one.
+                        // Preserve those changes in sequence order, including across rollover.
+                        uint next = NextAvailable(missing, current, publish.AvailableSequenceNumbers);
+                        if (next == current) return;
+                        missing = next;
+                        message = QueuedMessage(next);
+                    }
+                }
+                if (message == null)
+                {
+                    try
+                    {
+                        message = await RequestRepublishAsync(missing, _dispatchCancellation.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (_lock) message = QueuedMessage(missing);
+                        if (message == null)
+                        {
+                            _logger.LogWarning(ex, $"Subscription {SubscriptionId}: could not recover sequence {missing}");
+                            return;
+                        }
+                    }
+                }
+                if (message.SequenceNumber != missing || message.NotificationData.Count == 0) return;
+                try { ProcessNotification(message, generation); }
+                catch (UaException ex) { RaisePublishError(ex); return; }
+            }
+        }
+
         private void ProcessNotification(NotificationMessage message, int? generation)
         {
             if (message.NotificationData.Count == 0)
             {
+                ObserveKeepAliveSequence(message.SequenceNumber, generation);
                 OnKeepAlive?.Invoke();
                 return;
             }
 
             var sequence = message.SequenceNumber;
+            if (sequence != 0 && !IsNewer(sequence, _lastDeliveredSequence)) return;
             List<MonitoredItemNotification>? changes = null;
+            StatusCode? statusChange = null;
             try
             {
                 foreach (var data in message.NotificationData)
@@ -439,7 +527,7 @@ namespace TinyUa.Client.Subscriptions
                     var decoder = new BinaryDecoder(data.Body);
                     if (data.TypeId == StatusChangeType)
                     {
-                        new StatusCode(decoder.ReadUInt32()).Check();
+                        statusChange = new StatusCode(decoder.ReadUInt32());
                         DiagnosticInfo.Decode(decoder);
                         continue;
                     }
@@ -459,6 +547,7 @@ namespace TinyUa.Client.Subscriptions
                 throw new UaException(0x80070000, $"Subscription {SubscriptionId}, notification {sequence}: {ex.Message}");
             }
 
+            uint missing = 0;
             lock (_lock)
             {
                 if (IsSubscriptionDisposed || (generation.HasValue && generation.Value != _generation)) return;
@@ -467,12 +556,27 @@ namespace TinyUa.Client.Subscriptions
                     // Live and republished messages share this worker. Check only at commit,
                     // after all older queued messages have been delivered or explicitly dropped.
                     if (!IsNewer(sequence, _lastDeliveredSequence)) return;
+                    if (_dispatchOptions.OverflowPolicy == NotificationOverflowPolicy.Wait &&
+                        (_lastDeliveredSequence != 0 || _router != null) && sequence != NextSequence(_lastDeliveredSequence))
+                    {
+                        missing = NextSequence(_lastDeliveredSequence);
+                        BeginRefresh();
+                    }
                     _lastDeliveredSequence = sequence;
                     if (sequence == _failedSequence) _failedSequence = 0;
                     Acknowledge(sequence);
                 }
             }
 
+            if (missing != 0)
+            {
+                ReportGap(missing, sequence);
+            }
+            if (statusChange is { IsGood: false } status)
+            {
+                if (status.Value is 0x800A0000 or 0x80280000) Invalidate();
+                throw new UaException(status.Value, $"Subscription {SubscriptionId}: {status.GetStatusText()}");
+            }
             if (changes == null) return;
             foreach (var item in changes)
             {
@@ -483,6 +587,9 @@ namespace TinyUa.Client.Subscriptions
         }
 
         private void ProcessDataChange(uint clientHandle, DataValue? value, StatusCode status)
+            => DeliverSample(clientHandle, value, status, false, null);
+
+        private void DeliverSample(uint clientHandle, DataValue? value, StatusCode status, bool refresh, int? generation)
         {
 
             MonitoredItem? item;
@@ -493,16 +600,32 @@ namespace TinyUa.Client.Subscriptions
 
             lock (_lock)
             {
-                if (IsSubscriptionDisposed || !MonitoredItems.TryGetValue(clientHandle, out item))
+                if (!CanReuse || (generation.HasValue && generation.Value != _generation)
+                    || !MonitoredItems.TryGetValue(clientHandle, out item))
                     return;
                 capturedValue = value?.Value?.Value;
-                capturedStatus = status;
                 capturedSourceTs = value?.SourceTimestamp;
+                if ((refresh || item.FromRefresh) && capturedSourceTs.HasValue && item.LastSourceTime.HasValue)
+                {
+                    if (capturedSourceTs < item.LastSourceTime) return;
+                    if (capturedSourceTs == item.LastSourceTime && status == item.LastSampleStatus
+                        && item.LastScalar != null && item.LastScalar.Equals(capturedValue))
+                    {
+                        _refreshPending?.Remove(clientHandle);
+                        return;
+                    }
+                }
+                item.LastSourceTime = capturedSourceTs;
+                item.LastSampleStatus = status;
+                item.FromRefresh = refresh;
+                item.LastScalar = capturedValue is bool or byte or sbyte or short or ushort or int or uint or long or ulong
+                    or float or double or DateTime or Guid ? capturedValue : null;
+                _refreshPending?.Remove(clientHandle);
+                capturedStatus = status;
                 capturedServerTs = value?.ServerTimestamp;
-                item.LastValue = capturedValue;
-                item.LastStatus = capturedStatus;
             }
 
+            if (refresh) Interlocked.Increment(ref _refreshedItemCount);
             try { item.OnDataChange?.Invoke(item.NodeId, capturedValue, capturedStatus); }
             catch (Exception ex) { _logger?.LogWarning(ex, $"Subscription {SubscriptionId}: OnDataChange handler threw"); }
 
@@ -516,21 +639,49 @@ namespace TinyUa.Client.Subscriptions
         internal async Task DeleteAsync(CancellationToken cancellationToken = default)
         {
             await _mutationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (IsSubscriptionDisposed || cancellationToken.IsCancellationRequested)
+            {
+                _mutationLock.Release();
+                cancellationToken.ThrowIfCancellationRequested();
+                return;
+            }
+
+            // Once submitted, deletion owns the mutation lock and the server response.
+            // Cancelling the caller's wait must not resurrect a deleted subscription.
+            var deletion = FinishDeleteAsync();
+            try { await deletion.WaitAsync(cancellationToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                deletion.Forget(_logger, "Finish subscription deletion");
+                throw;
+            }
+        }
+
+        private async Task FinishDeleteAsync()
+        {
+            bool wasPublishing = IsPublishing;
+            _deleting = true;
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (IsSubscriptionDisposed) return;
+                StopPublishing();
                 if (_router != null && ReferenceEquals(_sessionId, _router.SessionId))
                 {
                     try
                     {
-                        var results = await _router.DeleteSubscriptionsAsync(new[] { SubscriptionId }, cancellationToken).ConfigureAwait(false);
+                        var results = await _router.DeleteSubscriptionsAsync(new[] { SubscriptionId }).ConfigureAwait(false);
                         if (results.Length != 1) throw new UaException(0x80070000, "Delete subscription result count mismatch.");
                         results[0].Check();
                     }
                     catch (UaException ex) when (ex.StatusCode == 0x80280000) { }
                 }
                 Invalidate();
+            }
+            catch
+            {
+                _deleting = false;
+                if (wasPublishing && _router != null && ReferenceEquals(_sessionId, _router.SessionId))
+                    StartPublishing();
+                throw;
             }
             finally { _mutationLock.Release(); }
         }
@@ -555,7 +706,12 @@ namespace TinyUa.Client.Subscriptions
 
             _router?.Unregister(SubscriptionId, this);
             Disposed?.Invoke(this);
-            lock (_lock) MonitoredItems.Clear();
+            lock (_lock)
+            {
+                MonitoredItems.Clear();
+                _queuedNotifications.Clear();
+                _refreshPending = null;
+            }
             if (_router != null && Volatile.Read(ref _deleteSent) == 0)
                 DeleteAfterDisposeAsync().Forget(_logger, "Dispose subscription on server");
         }
@@ -582,6 +738,8 @@ namespace TinyUa.Client.Subscriptions
             internal int Generation { get; init; }
             internal PublishResponse? PublishResponse { get; }
             internal NotificationMessage? RepublishedMessage { get; }
+            internal Exception? RecoveryError { get; }
+            internal CancellationToken RecoveryToken { get; }
             private readonly TaskCompletionSource<bool>? _completion;
 
             internal bool HasNotifications => (PublishResponse?.Parameters.NotificationMessage.NotificationData.Count
@@ -591,6 +749,13 @@ namespace TinyUa.Client.Subscriptions
                 ?? 0;
 
             internal DispatchItem(PublishResponse response) => PublishResponse = response;
+
+            internal DispatchItem(Exception? error, CancellationToken ct, TaskCompletionSource<bool> completion)
+            {
+                RecoveryError = error;
+                RecoveryToken = ct;
+                _completion = completion;
+            }
 
             internal DispatchItem(NotificationMessage message, TaskCompletionSource<bool> completion)
             {

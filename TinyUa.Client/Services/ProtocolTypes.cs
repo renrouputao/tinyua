@@ -95,29 +95,17 @@ namespace TinyUa.Client.Services
 
             header.ServiceDiagnostics = DiagnosticInfo.Decode(decoder);
             var stringCount = decoder.ReadArrayLength();
-            if (stringCount >= 0)
+            if (stringCount > 0)
             {
                 header.StringTable = new string[stringCount];
                 for (int i = 0; i < stringCount; i++)
                     header.StringTable[i] = decoder.ReadString() ?? "";
             }
+            else header.StringTable = Array.Empty<string>();
 
-            var typeId = NodeIdCodec.Decode(decoder);
-            var encoding = decoder.ReadByte();
-            if (encoding == 1)
-            {
-
-                var bodyLen = decoder.ReadInt32();
-                if (bodyLen > 0)
-                {
-                    decoder.ReadBytes(bodyLen);
-                }
-            }
-            else if (encoding == 2)
-            {
-
-                decoder.ReadString();
-            }
+            var additional = ExtensionObject.Decode(decoder);
+            if (additional.Encoding != 0 || additional.TypeId?.IsNull() == false)
+                header.AdditionalHeader = additional;
 
             return header;
         }
@@ -145,8 +133,9 @@ namespace TinyUa.Client.Services
             var result = new DiagnosticInfo();
             if ((mask & 0x01) != 0) result.SymbolicId = decoder.ReadInt32();
             if ((mask & 0x02) != 0) result.NamespaceUri = decoder.ReadInt32();
-            if ((mask & 0x04) != 0) result.Locale = decoder.ReadInt32();
-            if ((mask & 0x08) != 0) result.LocalizedText = decoder.ReadInt32();
+            // The wire order differs from the bit order (Part 6, Table 22).
+            if ((mask & 0x08) != 0) result.Locale = decoder.ReadInt32();
+            if ((mask & 0x04) != 0) result.LocalizedText = decoder.ReadInt32();
             if ((mask & 0x10) != 0) result.AdditionalInfo = decoder.ReadString();
             if ((mask & 0x20) != 0) result.InnerStatusCode = new StatusCode(decoder.ReadUInt32());
             if ((mask & 0x40) != 0) result.InnerDiagnosticInfo = Decode(decoder, depth + 1);

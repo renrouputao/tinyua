@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using TinyUa.Client.Connection;
 using TinyUa.Client.Services;
 using TinyUa.Client.Subscriptions;
 using TinyUa.Core.Types;
@@ -8,6 +9,61 @@ namespace TinyUa.Client.Tests;
 
 public class SubscriptionDispatchTests
 {
+    [Fact]
+    public void PublishTimeoutAllowsAllIdleRequestsToReturn()
+    {
+        Assert.Equal(TimeSpan.FromMinutes(2), PublishEngine.ResponseTimeout(1000, 2));
+        Assert.Equal(TimeSpan.FromSeconds(500), PublishEngine.ResponseTimeout(100000, 4));
+    }
+
+    private sealed class RecoveryRouter(UaConnection connection) : SubscriptionRouter(connection)
+    {
+        internal override Task<NotificationMessage> RepublishAsync(uint id, uint sequence, CancellationToken ct)
+            => Task.FromResult(CreateDataNotification(sequence).Parameters.NotificationMessage);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GapIsFilledBeforeDeliveryOrReportedWithoutStaleReplay(bool available)
+    {
+        await using var connection = new UaConnection();
+        using var sub = new Subscription(new RecoveryRouter(connection), 1, 1000, 10, 5);
+        sub.MonitoredItems[1] = new MonitoredItem { ClientHandle = 1 };
+        sub._running = true;
+        var seen = new ConcurrentQueue<uint>();
+        var errors = new ConcurrentQueue<Exception>();
+        sub.OnDataChange += (_, value, _) => seen.Enqueue((uint)value!);
+        sub.OnPublishError += errors.Enqueue;
+        await sub.EnqueuePublishResponseAsync(CreateDataNotification(1));
+        var third = CreateDataNotification(3);
+        third.Parameters.AvailableSequenceNumbers = available ? [2, 3] : [3];
+        await sub.EnqueuePublishResponseAsync(third);
+        await sub.EnqueueRepublishAsync(CreateDataNotification(2).Parameters.NotificationMessage);
+        Assert.Equal(available ? new uint[] { 1, 2, 3 } : new uint[] { 1, 3 }, seen);
+        Assert.Equal(!available, sub.HasNotificationGap);
+        Assert.Equal(available ? 0 : 1, errors.Count);
+        Assert.Equal(4u, sub.NextRepublishSequence);
+        sub.Invalidate();
+    }
+
+    [Fact]
+    public void ExpiredSubscriptionReportsOriginalStatusAndLeavesRegistry()
+    {
+        using var sub = CreateSubscription(NotificationOverflowPolicy.Wait);
+        var registry = new SubscriptionRegistry();
+        registry.Add(sub);
+        Exception? error = null;
+        sub.OnPublishError += ex => error = ex;
+        var response = CreateDataNotification(1);
+        response.Parameters.NotificationMessage.NotificationData =
+            [new ExtensionObject(new NodeId(820u), [0, 0, 10, 128, 0])];
+        sub.HandlePublishResponse(response);
+        Assert.Equal(0x800A0000u, Assert.IsType<UaException>(error).StatusCode);
+        Assert.True(sub.IsSubscriptionDisposed);
+        Assert.Empty(registry.Snapshot());
+    }
+
     [Fact]
     public async Task RepublishBehindBlockedCallbacksDeliversEachSequenceOnceAcrossWrap()
     {
