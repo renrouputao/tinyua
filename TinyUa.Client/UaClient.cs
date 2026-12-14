@@ -169,7 +169,8 @@ namespace TinyUa.Client
                 if (_stopRequested) throw new InvalidOperationException("Stop is still in progress.");
                 if (_runTask is { IsCompleted: false }) return _runTask.WaitAsync(cancellationToken);
                 if (IsConnected) return Task.CompletedTask;
-                if (_stateMachine.State == ClientState.Reconnecting) return EnsureConnectedAsync(cancellationToken);
+                if (_stateMachine.State is ClientState.Connected or ClientState.Reconnecting)
+                    return EnsureConnectedAsync(cancellationToken);
                 _runCancellation?.Dispose();
                 _runCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 var token = _runCancellation.Token;
@@ -279,8 +280,7 @@ namespace TinyUa.Client
             // polls later. Reading it once here pre-compiles (JIT) the entire Read call stack
             // (ExecuteWithRetryAsync<ReadResult[]> → UaConnection.ReadAsync(NodeId[]) →
             // ReadRequest.Encode / ReadResponse.Decode / DataValue / Variant decoding) so the
-            // caller's first business Read doesn't pay the one-time ~4ms JIT cost. A failure here
-            // only logs a warning: the connection itself has already succeeded.
+            // caller's first business Read doesn't pay the one-time ~4ms JIT cost.
             if (_options.WarmupOnConnect)
             {
                 try
@@ -303,7 +303,7 @@ namespace TinyUa.Client
                         _logger.LogWarning("Warmup read returned a bad or empty result (ignored)");
                     }
                 }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                catch (UaException ex) when (ex.StatusCode != 0x800A0000 && !IsConnectionError(ex) && _client.IsAlive)
                 {
                     _logger.LogWarning(ex, "Warmup read of Server.ServerStatus failed (ignored)");
                 }
@@ -313,14 +313,15 @@ namespace TinyUa.Client
             var sessionId = _client.SessionId;
             var authToken = _client.AuthenticationToken ?? new NodeId();
             _reconnectEngine?.Dispose();
-            var engine = new ReconnectEngine(_client, _options, _logger);
+            var engine = new ReconnectEngine(_client, _options, _logger, _subscriptions);
             _reconnectEngine = engine;
             _reconnectEngine.ReconnectCompleted += (lossless) =>
             {
                 if (!_stateMachine.Transition(state => !IsDisposed && !_stopRequested
                     && ReferenceEquals(_reconnectEngine, engine) && state == ClientState.Reconnecting
-                    ? ClientState.Connected : null)) return;
+                    ? RequireLiveConnection() : null)) return;
 
+                if (_stopRequested || !IsConnected) return;
                 StartKeepAlive();
 
                 // Publishing was stopped when the connection dropped; the session-level publish
@@ -331,11 +332,19 @@ namespace TinyUa.Client
                     try { sub.StartPublishing(); } catch { }
                 }
 
-                RaiseSubscriptionsRecovered(lossless);
+                if (!_stopRequested && IsConnected) RaiseSubscriptionsRecovered(lossless);
             };
-            _reconnectEngine.ReconnectFailed += () => _stateMachine.Transition(state =>
-                ReferenceEquals(_reconnectEngine, engine) && state == ClientState.Reconnecting
+            _reconnectEngine.ReconnectFailed += () =>
+            {
+                lock (_lifecycleLock)
+                {
+                    if (!ReferenceEquals(_reconnectEngine, engine) || State != ClientState.Reconnecting) return;
+                    foreach (var sub in _subscriptions.DrainForShutdown(new UaConnectionException("Session lost.")))
+                        sub.Invalidate();
+                }
+                _stateMachine.Transition(state => ReferenceEquals(_reconnectEngine, engine) && state == ClientState.Reconnecting
                     ? ClientState.Disconnected : null);
+            };
             _reconnectEngine.ReconnectBackoff += RaiseReconnectBackoff;
 
             if (sessionId != null)
@@ -344,8 +353,14 @@ namespace TinyUa.Client
             cancellationToken.ThrowIfCancellationRequested();
             bool connectCompleted = _stateMachine.Transition(state =>
                 !IsDisposed && !_stopRequested && state == ClientState.Connecting
-                    ? ClientState.Connected : null);
+                    ? RequireLiveConnection() : null);
             if (connectCompleted && !_stopRequested) StartKeepAlive();
+        }
+
+        private ClientState RequireLiveConnection()
+        {
+            if (!_client.IsAlive) throw new UaConnectionException("Transport closed before connection completed.");
+            return ClientState.Connected;
         }
 
         /// <summary>Stop the connection and release the session. Returns immediately if already disconnected.</summary>
@@ -476,7 +491,7 @@ namespace TinyUa.Client
                 return;
 
             if (reconnect.IsReady)
-                await reconnect.Engine!.ReconnectAsync(reconnect.EndpointUrl!, RebuildSubscriptionAsync);
+                await RecoverAsync(reconnect).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -516,16 +531,19 @@ namespace TinyUa.Client
         {
             var request = EnterReconnecting();
             if (request.StateChanged && request.IsReady)
-                request.Engine!.ReconnectAsync(request.EndpointUrl!, RebuildSubscriptionAsync).Forget(_logger, "Background reconnect");
+                RecoverAsync(request).Forget(_logger, "Background reconnect");
         }
 
-        private async Task<Subscription?> RebuildSubscriptionAsync(SubscriptionTemplate template)
+        private async Task<bool> RecoverAsync(ReconnectRequest request)
         {
-            var subscription = template.ActiveSubscription;
-            if (subscription == null || subscription.IsSubscriptionDisposed) return null;
-            await subscription.RebuildAsync(template.CancellationToken).ConfigureAwait(false);
-            template.SubscriptionId = subscription.SubscriptionId;
-            return subscription;
+            // A new disconnect can occur during the Connected callback, before the previous
+            // single-flight task has completed. Join it and recheck the state before returning.
+            while (!_stopRequested && !IsDisposed && ReferenceEquals(request.Engine, _reconnectEngine)
+                && State == ClientState.Reconnecting)
+            {
+                if (!await request.Engine!.ReconnectAsync(request.EndpointUrl!).ConfigureAwait(false)) return false;
+            }
+            return IsConnected && ReferenceEquals(request.Engine, _reconnectEngine);
         }
 
         private async Task EnsureConnectedAsync(CancellationToken cancellationToken = default)
@@ -543,16 +561,12 @@ namespace TinyUa.Client
             if (reconnect.StateChanged)
                 _logger.LogWarning($"EnsureConnectedAsync: connection dead (alive={_client.IsAlive}) — triggering reconnect");
 
-            var success = await reconnect.Engine!.ReconnectAsync(reconnect.EndpointUrl!, RebuildSubscriptionAsync)
+            var success = await RecoverAsync(reconnect)
                 .WithTimeout((int)_options.Timeout, "Timed out waiting for reconnection")
                 .WaitAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            if (success)
-            {
-
-                return;
-            }
+            if (success && IsConnected) return;
             throw new UaConnectionException($"Reconnect failed after max retries ({_options.ReconnectMaxRetries})");
         }
 
@@ -648,12 +662,12 @@ namespace TinyUa.Client
         /// <typeparam name="T">Target type, e.g. <c>int</c>, <c>double</c>, <c>string</c>, <c>DateTime</c>.</typeparam>
         /// <param name="nodeId">The node to read.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns>The typed value, or <c>default(T)</c> on failure or type mismatch.</returns>
+        /// <returns>The typed value for Good status, or <c>default(T)</c> for Bad, Uncertain, missing or mismatched values.</returns>
         public async Task<T?> ReadValueAsync<T>(NodeId nodeId, CancellationToken cancellationToken = default)
         {
             if (nodeId == null) throw new ArgumentNullException(nameof(nodeId));
             var result = await ReadAsync(nodeId, AttributeId.Value, cancellationToken).ConfigureAwait(false);
-            return ExtractValue<T>(result?.DataValue);
+            return ExtractValue<T>(result);
         }
 
         /// <summary>
@@ -663,22 +677,16 @@ namespace TinyUa.Client
         /// <param name="nodeId">The node to read.</param>
         /// <param name="attributeId">The attribute to read.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
+        /// <returns>The typed value for Good status, or <c>default(T)</c> for Bad, Uncertain, missing or mismatched values.</returns>
         public async Task<T?> ReadValueAsync<T>(NodeId nodeId, AttributeId attributeId, CancellationToken cancellationToken = default)
         {
             if (nodeId == null) throw new ArgumentNullException(nameof(nodeId));
             var result = await ReadAsync(nodeId, attributeId, cancellationToken).ConfigureAwait(false);
-            return ExtractValue<T>(result?.DataValue);
+            return ExtractValue<T>(result);
         }
 
-        private static T? ExtractValue<T>(DataValue? result)
-        {
-            if (result?.Value?.Value != null)
-            {
-                try { return (T?)result.Value.Value; }
-                catch (InvalidCastException) { return default; }
-            }
-            return default;
-        }
+        internal static T? ExtractValue<T>(ReadResult? result)
+            => result?.StatusCode.IsGood == true && result.DataValue?.Value?.Value is T value ? value : default;
 
         /// <summary>
         /// Read a node by string NodeId and cast to the specified type. The most convenient read method.
@@ -687,7 +695,7 @@ namespace TinyUa.Client
         /// <typeparam name="T">Target type.</typeparam>
         /// <param name="nodeIdString">The NodeId string.</param>
         /// <param name="cancellationToken">Cancellation token.</param>
-        /// <returns>The typed value.</returns>
+        /// <returns>The typed value for Good status, or <c>default(T)</c> for Bad, Uncertain, missing or mismatched values.</returns>
         public async Task<T?> ReadValueAsync<T>(string nodeIdString, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrEmpty(nodeIdString))
@@ -798,9 +806,6 @@ namespace TinyUa.Client
             return await ExecuteWithRetryAsync("BrowseNext", () => _client!.BrowseNextAsync(continuationPoint, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
 
-        private Task<Subscription> GetOrCreateDefaultSubscriptionAsync(double interval, CancellationToken cancellationToken = default)
-            => _subscriptions.GetOrCreateAsync(interval, () => CreateSubscriptionAsync(interval, cancellationToken), cancellationToken);
-
         /// <summary>
         /// Create a subscription. Multiple calls with the same <paramref name="publishingInterval"/>
         /// will share a single subscription. Subscriptions are automatically recovered on reconnect.
@@ -812,29 +817,33 @@ namespace TinyUa.Client
         {
             await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
 
+            return await GetOrCreateDefaultSubscriptionAsync(publishingInterval, cancellationToken).ConfigureAwait(false);
+        }
+
+        private Task<Subscription> GetOrCreateDefaultSubscriptionAsync(double interval, CancellationToken cancellationToken)
+            => _subscriptions.GetOrCreateAsync(interval, () => CreateAndRegisterSubscriptionAsync(interval, cancellationToken), cancellationToken);
+
+        private async Task<Subscription> CreateAndRegisterSubscriptionAsync(double publishingInterval, CancellationToken cancellationToken)
+        {
+            ThrowIfDisposed();
+            var engine = _reconnectEngine;
             var sub = await SubscriptionManager.CreateSubscriptionAsync(
                 _subscriptionRouter,
                 publishingInterval,
-                autoStart: true,
+                autoStart: false,
                 _options.MaxPublishRequests,
                 _logger,
                 _options.SubscriptionDispatch, cancellationToken).ConfigureAwait(false);
 
-            var template = new SubscriptionTemplate
-            {
-                SubscriptionId = sub.SubscriptionId,
-                PublishingInterval = publishingInterval,
-                LifetimeCount = sub.LifetimeCount,
-                MaxKeepAliveCount = sub.MaxKeepAliveCount,
-                MaxPublishRequests = _options.MaxPublishRequests
-            };
-            sub.Disposed += OnSubscriptionDisposed;
             lock (_lifecycleLock)
             {
-                if (_stopRequested || State != ClientState.Connected || IsDisposed)
-                { sub.Dispose(); throw new UaConnectionException("Connection stopped during subscription creation."); }
-                _reconnectEngine?.RegisterSubscription(template, sub);
+                if (!ReferenceEquals(engine, _reconnectEngine) || _stopRequested || !IsConnected || IsDisposed)
+                {
+                    sub.Invalidate();
+                    throw new UaConnectionException("Connection stopped during subscription creation.");
+                }
                 _subscriptions.Add(sub);
+                sub.StartPublishing();
             }
             return sub;
         }
@@ -845,8 +854,6 @@ namespace TinyUa.Client
         public async Task DeleteSubscriptionAsync(Subscription subscription, CancellationToken cancellationToken = default)
         {
             if (subscription == null) throw new ArgumentNullException(nameof(subscription));
-            _reconnectEngine?.UnregisterSubscription(subscription);
-            _subscriptions.Remove(subscription);
             await subscription.DeleteAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -878,10 +885,8 @@ namespace TinyUa.Client
             if (nodeId == null) throw new ArgumentNullException(nameof(nodeId));
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             var item = await sub.AddMonitoredItemAsync(nodeId, handler, queueSize, cancellationToken).ConfigureAwait(false);
-            UpdateTemplate(sub, nodeId, interval, queueSize, handler, clientHandle: item.ClientHandle);
             return (sub, item.MonitoredItemId);
         }
 
@@ -900,8 +905,7 @@ namespace TinyUa.Client
             if (nodeIds.Length == 0) throw new ArgumentException("NodeIds array cannot be empty", nameof(nodeIds));
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             await sub.AddBatchAsync(nodeIds, interval, handler, queueSize, null, cancellationToken).ConfigureAwait(false);
             return sub;
         }
@@ -924,10 +928,8 @@ namespace TinyUa.Client
             if (nodeId == null) throw new ArgumentNullException(nameof(nodeId));
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             var item = await sub.AddMonitoredItemAsync(nodeId, interval, handler: null, queueSize, handlerEx: handler, cancellationToken: cancellationToken).ConfigureAwait(false);
-            UpdateTemplate(sub, nodeId, interval, queueSize, handler: null, handlerEx: handler, clientHandle: item.ClientHandle);
             return (sub, item.MonitoredItemId);
         }
 
@@ -947,41 +949,9 @@ namespace TinyUa.Client
             if (nodeIds.Length == 0) throw new ArgumentException("NodeIds array cannot be empty", nameof(nodeIds));
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             await sub.AddBatchAsync(nodeIds, interval, null, queueSize, handler, cancellationToken).ConfigureAwait(false);
             return sub;
-        }
-
-        private void OnSubscriptionDisposed(Subscription sub)
-        {
-            _reconnectEngine?.UnregisterSubscription(sub);
-            _subscriptions.Remove(sub);
-            sub.Disposed -= OnSubscriptionDisposed;
-        }
-
-        private void UpdateTemplate(Subscription sub, NodeId nodeId, double samplingInterval, uint queueSize, DataChangeHandler? handler, DataChangeHandlerEx? handlerEx = null, uint clientHandle = 0)
-        {
-
-            _reconnectEngine?.RegisterSubscription(new SubscriptionTemplate
-            {
-                SubscriptionId = sub.SubscriptionId,
-                PublishingInterval = sub.PublishingInterval,
-                LifetimeCount = sub.LifetimeCount,
-                MaxKeepAliveCount = sub.MaxKeepAliveCount,
-                Items = new System.Collections.Generic.List<MonitoredItemTemplate>
-                {
-                    new MonitoredItemTemplate
-                    {
-                        NodeId = nodeId,
-                        SamplingInterval = samplingInterval,
-                        QueueSize = queueSize,
-                        ClientHandle = clientHandle,
-                        Handler = handler,
-                        HandlerEx = handlerEx
-                    }
-                }
-            }, sub);
         }
 
         /// <summary>
@@ -1059,8 +1029,7 @@ namespace TinyUa.Client
             CancellationToken cancellationToken = default)
         {
             var nodeId = ParseNodeId(nodeIdString);
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             DataChangeHandler handler = (_, value, status) =>
             {
                 if (status.IsGood && value is T typed)
@@ -1068,8 +1037,7 @@ namespace TinyUa.Client
                 else
                     onDataChanged(default);
             };
-            var item = await sub.AddMonitoredItemAsync(nodeId, handler, cancellationToken: cancellationToken).ConfigureAwait(false);
-            UpdateTemplate(sub, nodeId, interval, 0, handler, clientHandle: item.ClientHandle);
+            await sub.AddMonitoredItemAsync(nodeId, handler, cancellationToken: cancellationToken).ConfigureAwait(false);
             return sub;
         }
 
@@ -1090,8 +1058,7 @@ namespace TinyUa.Client
             CancellationToken cancellationToken = default)
         {
             var nodeId = ParseNodeId(nodeIdString);
-            await EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
-            var sub = await GetOrCreateDefaultSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
+            var sub = await CreateSubscriptionAsync(interval, cancellationToken).ConfigureAwait(false);
             DataChangeHandler handler = (_, value, status) =>
             {
                 if (status.IsGood && value is T typed)
@@ -1099,8 +1066,7 @@ namespace TinyUa.Client
                 else
                     onDataChanged(default, status);
             };
-            var item = await sub.AddMonitoredItemAsync(nodeId, handler, cancellationToken: cancellationToken).ConfigureAwait(false);
-            UpdateTemplate(sub, nodeId, interval, 0, handler, clientHandle: item.ClientHandle);
+            await sub.AddMonitoredItemAsync(nodeId, handler, cancellationToken: cancellationToken).ConfigureAwait(false);
             return sub;
         }
     }

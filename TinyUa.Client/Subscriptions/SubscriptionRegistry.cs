@@ -60,7 +60,7 @@ namespace TinyUa.Client.Subscriptions
         }
 
         /// <summary>
-        /// Returns an existing subscription whose publishing interval matches within 0.001 ms, or
+        /// Returns an existing subscription with the same requested interval rounded to 0.001 ms, or
         /// creates one via <paramref name="factory"/>. Concurrent calls for the same interval
         /// share a single in-flight creation.
         /// </summary>
@@ -79,7 +79,7 @@ namespace TinyUa.Client.Subscriptions
             {
                 foreach (var sub in _active)
                 {
-                    if (!sub.IsSubscriptionDisposed && Math.Abs(sub.PublishingInterval - interval) < 0.001)
+                    if (!sub.IsSubscriptionDisposed && Math.Round(sub.RequestedPublishingInterval, 3) == intervalKey)
                         return sub;
                 }
 

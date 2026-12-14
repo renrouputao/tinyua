@@ -9,6 +9,64 @@ namespace TinyUa.Client.Tests;
 public class SubscriptionDispatchTests
 {
     [Fact]
+    public async Task RepublishBehindBlockedCallbacksDeliversEachSequenceOnceAcrossWrap()
+    {
+        using var release = new ManualResetEventSlim();
+        using var sub = CreateSubscription(NotificationOverflowPolicy.Wait);
+        var seen = new ConcurrentQueue<uint>();
+        sub.OnDataChange += (_, value, _) =>
+        {
+            seen.Enqueue((uint)value!);
+            release.Wait(TimeSpan.FromSeconds(5));
+        };
+        try
+        {
+            await sub.EnqueuePublishResponseAsync(CreateDataNotification(uint.MaxValue - 1));
+            await WaitUntilAsync(() => seen.Count == 1);
+            await sub.EnqueuePublishResponseAsync(CreateDataNotification(uint.MaxValue));
+            var waiting = sub.EnqueuePublishResponseAsync(CreateDataNotification(1));
+            var retry = sub.EnqueueRepublishAsync(CreateDataNotification(uint.MaxValue).Parameters.NotificationMessage);
+            release.Set();
+            await Task.WhenAll(waiting, retry).WaitAsync(TimeSpan.FromSeconds(2));
+            await sub.EnqueueRepublishAsync(CreateDataNotification(1).Parameters.NotificationMessage);
+            var sameValue = CreateDataNotification(1).Parameters.NotificationMessage;
+            sameValue.SequenceNumber = 2;
+            await sub.EnqueueRepublishAsync(sameValue);
+            Assert.Equal(new uint[] { uint.MaxValue - 1, uint.MaxValue, 1, 1 }, seen);
+            Assert.Equal(2u, sub.LastSequenceNumber);
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public async Task IncompleteNotificationHasNoPartialCallbacksOrAckAndRepublishReportsError()
+    {
+        using var sub = CreateSubscription(NotificationOverflowPolicy.Wait);
+        var errors = new ConcurrentQueue<Exception>();
+        sub.OnPublishError += errors.Enqueue;
+        int delivered = 0;
+        sub.OnDataChange += (_, _, _) => { delivered++; throw new InvalidOperationException("handler"); };
+        var response = CreateDataNotification(7);
+        var message = response.Parameters.NotificationMessage;
+        message.NotificationData.Add(new ExtensionObject(new NodeId(811u), new byte[] { 1 }));
+        sub.HandlePublishResponse(response);
+        Assert.Single(errors);
+        await Assert.ThrowsAsync<UaException>(() => sub.EnqueueRepublishAsync(message));
+        Assert.True(sub.HasNotificationGap);
+        Assert.Equal(7u, sub.NextRepublishSequence);
+        Assert.Equal(0u, sub.LastSequenceNumber);
+        Assert.Empty(sub.TakeAcknowledgements());
+        Assert.Equal(0, delivered);
+        message.NotificationData.RemoveAt(1);
+        await sub.EnqueueRepublishAsync(message);
+        Assert.False(sub.HasNotificationGap);
+        Assert.Equal(8u, sub.NextRepublishSequence);
+        Assert.Equal(7u, sub.LastSequenceNumber);
+        Assert.Equal(new uint[] { 7 }, sub.TakeAcknowledgements());
+        Assert.Equal(1, delivered);
+    }
+
+    [Fact]
     public void Options_Clone_CopiesSubscriptionDispatch()
     {
         var source = new UaClientOptions
@@ -93,6 +151,7 @@ public class SubscriptionDispatchTests
 
             releaseCallback.Set();
             await WaitUntilAsync(() => subscription.PendingNotificationMessages == 0);
+            await WaitUntilAsync(() => subscription.NotificationCount == 2);
             Assert.Equal(3u, subscription.LastSequenceNumber);
         }
         finally

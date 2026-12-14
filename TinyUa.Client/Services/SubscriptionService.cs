@@ -46,13 +46,12 @@ namespace TinyUa.Client.Services
         {
             encoder.WriteUInt32(ClientHandle);
             encoder.WriteDouble(SamplingInterval);
-            encoder.WriteByte(2);
-            encoder.WriteUInt16(0);
-            encoder.WriteUInt32(0);
-            encoder.WriteByte(0);
+            (Filter ?? EmptyFilter).Encode(encoder);
             encoder.WriteUInt32(QueueSize);
             encoder.WriteBoolean(DiscardOldest);
         }
+
+        private static readonly ExtensionObject EmptyFilter = new();
     }
 
     /// <summary>

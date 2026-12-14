@@ -119,14 +119,14 @@ namespace TinyUa.Core.Types
             VariantType = type ?? GuessType(value);
             IsArray = isArrayValue;
 
-            if (IsArray && value is Array arr)
+            if (IsArray && value is Array { Rank: > 1, Length: > 0 } arr)
             {
                 var dims = new int[arr.Rank];
                 for (int i = 0; i < arr.Rank; i++)
                 {
                     dims[i] = arr.GetLength(i);
                 }
-                Dimensions = dims.Length > 1 ? dims : null;
+                Dimensions = dims;
             }
         }
 

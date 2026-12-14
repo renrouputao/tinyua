@@ -119,6 +119,8 @@ namespace TinyUa.Client.Services
             {
                 data.Notifications.Add(MonitoredItemNotification.Decode(decoder));
             }
+            int diagnosticCount = decoder.ReadArrayLength();
+            for (int i = 0; i < diagnosticCount; i++) DiagnosticInfo.Decode(decoder);
             return data;
         }
     }

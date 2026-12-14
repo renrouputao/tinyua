@@ -348,8 +348,6 @@ namespace TinyUa.Core.Types
     /// </summary>
     public class DataValue
     {
-        private byte _encoding;
-
         /// <summary>
         /// Gets or sets the variant value.
         /// </summary>
@@ -424,35 +422,28 @@ namespace TinyUa.Core.Types
         /// <param name="encoder">The binary encoder to write to.</param>
         public void Encode(BinaryEncoder encoder)
         {
-            _encoding = 0;
+            var value = Value;
+            var status = StatusCode?.Value ?? 0;
+            var source = SourceTimestamp;
+            var server = ServerTimestamp;
+            var sourcePs = SourcePicoseconds;
+            var serverPs = ServerPicoseconds;
 
-            if (Value != null && Value.VariantType != VariantType.Null)
-                _encoding |= 0x01;
-            if (StatusCode != null && StatusCode.Value.Value != 0)
-                _encoding |= 0x02;
-            if (SourceTimestamp.HasValue)
-                _encoding |= 0x04;
-            if (ServerTimestamp.HasValue)
-                _encoding |= 0x08;
-            if (SourcePicoseconds.HasValue)
-                _encoding |= 0x10;
-            if (ServerPicoseconds.HasValue)
-                _encoding |= 0x20;
+            byte mask = 0;
+            if (value is { VariantType: not VariantType.Null }) mask |= 0x01;
+            if (status != 0) mask |= 0x02;
+            if (source.HasValue) mask |= 0x04;
+            if (server.HasValue) mask |= 0x08;
+            if (sourcePs.HasValue) mask |= 0x10;
+            if (serverPs.HasValue) mask |= 0x20;
 
-            encoder.WriteByte(_encoding);
-
-            if ((_encoding & 0x01) != 0)
-                VariantCodec.Encode(encoder, Value);
-            if ((_encoding & 0x02) != 0)
-                encoder.WriteUInt32(StatusCode!.Value.Value);
-            if ((_encoding & 0x04) != 0)
-                encoder.WriteDateTime(SourceTimestamp!.Value);
-            if ((_encoding & 0x10) != 0)
-                encoder.WriteUInt16(SourcePicoseconds!.Value);
-            if ((_encoding & 0x08) != 0)
-                encoder.WriteDateTime(ServerTimestamp!.Value);
-            if ((_encoding & 0x20) != 0)
-                encoder.WriteUInt16(ServerPicoseconds!.Value);
+            encoder.WriteByte(mask);
+            if ((mask & 0x01) != 0) VariantCodec.Encode(encoder, value);
+            if (status != 0) encoder.WriteUInt32(status);
+            if (source.HasValue) encoder.WriteDateTime(source.Value);
+            if (sourcePs.HasValue) encoder.WriteUInt16(sourcePs.Value);
+            if (server.HasValue) encoder.WriteDateTime(server.Value);
+            if (serverPs.HasValue) encoder.WriteUInt16(serverPs.Value);
         }
 
         /// <summary>
@@ -530,12 +521,11 @@ namespace TinyUa.Core.Types
         /// <param name="encoder">The binary encoder to write to.</param>
         public void Encode(BinaryEncoder encoder)
         {
+            var encoding = Encoding;
+            if (encoding > 2) throw new UaException(0x80060000, $"Unknown ExtensionObject encoding: {encoding}");
             NodeIdCodec.Encode(encoder, TypeId);
-            encoder.WriteByte(Encoding);
-            if (Encoding == 1 && Body != null)
-            {
-                encoder.WriteByteString(Body);
-            }
+            encoder.WriteByte(encoding);
+            if (encoding != 0) encoder.WriteByteString(Body);
         }
 
         /// <summary>
@@ -549,10 +539,8 @@ namespace TinyUa.Core.Types
             obj.TypeId = NodeIdCodec.Decode(decoder);
             obj.Encoding = decoder.ReadByte();
 
-            if ((obj.Encoding & 0x01) != 0)
-            {
-                obj.Body = decoder.ReadByteString();
-            }
+            if (obj.Encoding > 2) throw new UaException(0x80070000, $"Unknown ExtensionObject encoding: {obj.Encoding}");
+            if (obj.Encoding != 0) obj.Body = decoder.ReadByteString();
 
             return obj;
         }

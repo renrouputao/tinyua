@@ -13,6 +13,93 @@ namespace TinyUa.Security.Tests;
 public class NegotiatedChunkTests
 {
     [Fact]
+    public void SenderAndReceiverAgreeOnLegacySequenceRollover()
+    {
+        var sender = new SecureConnection(new NoneSecurityPolicy());
+        var receiver = new SecureConnection(new NoneSecurityPolicy());
+        const uint threshold = uint.MaxValue - 1024;
+        typeof(SecureConnection).GetField("_sequenceNumber",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(sender, threshold - 2);
+        foreach (uint sequence in new uint[] { threshold - 1, threshold, threshold + 1, 1, 2 })
+        {
+            var wire = sender.MessageToBinary(new ArraySegment<byte>(new byte[] { 5 }));
+            Assert.Equal(sequence, BinaryPrimitives.ReadUInt32LittleEndian(wire.AsSpan(16)));
+            var header = Header.Decode(new BinaryDecoder(wire));
+            Assert.NotNull(receiver.ReceiveFromHeaderAndBody(header, wire[12..]));
+            if (sequence == 2)
+                Assert.Throws<UaException>(() => receiver.ReceiveFromHeaderAndBody(header, wire[12..]));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NoWaitDisconnectedBeforeRegistrationThrowsWithoutCallbacks(bool waitForLock)
+    {
+        using var client = new UaSocketClient();
+        var sendLock = (SemaphoreSlim)typeof(UaSocketClient).GetField("_sendLock",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(client)!;
+        if (waitForLock) await sendLock.WaitAsync();
+        int calls = 0;
+        var pending = client.SendRequestNoWait(new GetEndpointsRequest(),
+            _ => { calls++; return Task.CompletedTask; }, onError: _ => calls++, responseTimeout: TimeSpan.FromMilliseconds(20));
+        if (waitForLock)
+        {
+            Assert.False(pending.IsCompleted);
+            sendLock.Release();
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AbortCompletesOnlyMatchingRequestAndClearsPartialMessage(bool noWait)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var deadline = new CancellationTokenSource(5000);
+        using var client = new UaSocketClient(3000);
+        var accept = listener.AcceptTcpClientAsync(deadline.Token);
+        await client.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, deadline.Token);
+        using var peer = await accept;
+        var stream = peer.GetStream();
+        await CompleteHelloAsync(client, stream, deadline.Token);
+
+        var server = new SecureConnection(new NoneSecurityPolicy());
+        var completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<byte[]> first;
+        if (noWait)
+        {
+            await client.SendRequestNoWait(new GetEndpointsRequest(),
+                bytes => { completion.SetResult(bytes); return Task.CompletedTask; }, onError: ex => completion.SetException(ex));
+            first = completion.Task;
+        }
+        else first = client.SendRequestAsync(new GetEndpointsRequest());
+        var firstRequest = await ReadFrameAsync(stream, deadline.Token);
+        var firstId = BinaryPrimitives.ReadUInt32LittleEndian(firstRequest.AsSpan(20));
+        var second = client.SendRequestAsync(new GetEndpointsRequest());
+        var secondRequest = await ReadFrameAsync(stream, deadline.Token);
+        var secondId = BinaryPrimitives.ReadUInt32LittleEndian(secondRequest.AsSpan(20));
+        var part = server.MessageToBinary(new ArraySegment<byte>(new byte[] { 7 }), requestId: firstId);
+        part[3] = ChunkType.Intermediate;
+        using var body = new BinaryEncoder();
+        new ErrorMessage { Error = new StatusCode(0x80B90000), Reason = "Response too large" }.Encode(body);
+        var abort = server.MessageToBinary(body.GetBuffer(), requestId: firstId);
+        abort[3] = ChunkType.Abort;
+        await stream.WriteAsync(part, deadline.Token);
+        await stream.WriteAsync(abort, deadline.Token);
+        await stream.WriteAsync(server.MessageToBinary(new ArraySegment<byte>(new byte[] { 42 }), requestId: secondId), deadline.Token);
+        var error = await Assert.ThrowsAsync<UaException>(() => first.WaitAsync(deadline.Token));
+        Assert.Equal(0x80B90000u, error.StatusCode);
+        Assert.Contains("Response too large", error.Message);
+        Assert.Equal(new byte[] { 42 }, await second.WaitAsync(deadline.Token));
+        Assert.True(client.IsAlive);
+        await client.DisconnectAsync();
+    }
+
+    [Fact]
     public void NegotiatedMessageAndChunkLimitsAreEnforcedBeforeEncoding()
     {
         var connection = new SecureConnection(new NoneSecurityPolicy());
@@ -131,16 +218,7 @@ public class NegotiatedChunkTests
         await client.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndpoint).Port, deadline.Token);
         using var peer = await accept;
         var stream = peer.GetStream();
-        var hello = client.SendHelloAsync("opc.tcp://localhost", cancellationToken: deadline.Token);
-        await ReadFrameAsync(stream, deadline.Token);
-        using var ackEncoder = new BinaryEncoder();
-        new Acknowledge().Encode(ackEncoder);
-        var ack = new byte[28];
-        "ACKF"u8.CopyTo(ack);
-        BinaryPrimitives.WriteInt32LittleEndian(ack.AsSpan(4), ack.Length);
-        ackEncoder.ToByteArray().CopyTo(ack, 8);
-        await stream.WriteAsync(ack, deadline.Token);
-        await hello;
+        await CompleteHelloAsync(client, stream, deadline.Token);
 
         var received = new System.Collections.Concurrent.ConcurrentQueue<int>();
         var complete = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -167,6 +245,20 @@ public class NegotiatedChunkTests
         }
         finally { release.TrySetResult(true); }
         await client.DisconnectAsync();
+    }
+
+    private static async Task CompleteHelloAsync(UaSocketClient client, NetworkStream stream, CancellationToken ct)
+    {
+        var hello = client.SendHelloAsync("opc.tcp://localhost", cancellationToken: ct);
+        await ReadFrameAsync(stream, ct);
+        using var ackEncoder = new BinaryEncoder();
+        new Acknowledge().Encode(ackEncoder);
+        var ack = new byte[28];
+        "ACKF"u8.CopyTo(ack);
+        BinaryPrimitives.WriteInt32LittleEndian(ack.AsSpan(4), ack.Length);
+        ackEncoder.ToByteArray().CopyTo(ack, 8);
+        await stream.WriteAsync(ack, ct);
+        await hello;
     }
 
     private static async Task<byte[]> ReadFrameAsync(NetworkStream stream, CancellationToken ct)

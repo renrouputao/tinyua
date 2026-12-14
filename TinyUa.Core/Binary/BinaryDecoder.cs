@@ -11,6 +11,7 @@ namespace TinyUa.Core.Binary
     /// </summary>
     public class BinaryDecoder : IDisposable
     {
+        private static readonly long MaxFileTime = DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc).ToFileTimeUtc();
         private byte[] _data;
         private int _offset;
         private int _count;
@@ -50,6 +51,8 @@ namespace TinyUa.Core.Binary
         /// Gets the current read position within the buffer.
         /// </summary>
         public int Position => _position;
+
+        internal int VariantDepth { get; set; }
 
         /// <summary>
         /// Gets the total number of bytes available in the buffer.
@@ -251,10 +254,10 @@ namespace TinyUa.Core.Binary
 
         private static DateTime FromWinFileTime(long ticks)
         {
-            if (ticks == 0)
+            if (ticks <= 0)
                 return DateTime.MinValue;
 
-            if (ticks == Int64.MaxValue)
+            if (ticks >= MaxFileTime)
                 return DateTime.MaxValue;
 
             return DateTime.FromFileTimeUtc(ticks);

@@ -34,6 +34,247 @@ public class AuditLifecycleRegressionTests
     };
 
     [Fact]
+    public async Task WarmupDisconnectCannotCompleteTheHandshake()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, 5, closeAtFault: true);
+        var options = Options();
+        options.WarmupOnConnect = true;
+        await using var client = new UaClient(proxy.Url, options);
+        var states = new List<ClientState>();
+        client.StateChanged += states.Add;
+        await Assert.ThrowsAsync<UaConnectionException>(() => client.RunAsync());
+        Assert.True(proxy.FaultReached.Task.IsCompleted);
+        Assert.DoesNotContain(ClientState.Connected, states);
+        Assert.Equal(ClientState.Disconnected, client.State);
+    }
+
+    [Fact]
+    public async Task SlowCallbackAndSessionReactivationDoNotRepeatQueuedSamples()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        var options = Options();
+        options.ReconnectMaxRetries = 2;
+        await using var client = new UaClient(proxy.Url, options);
+        await client.RunAsync();
+        var recovered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SubscriptionsRecovered += lossless => recovered.TrySetResult(lossless);
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<DateTime>();
+        using var release = new ManualResetEventSlim();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            var sub = await client.SubscribeAsync<DateTime>("i=2258", time =>
+            {
+                seen.Enqueue(time);
+                release.Wait(deadline.Token);
+            }, 100);
+            while (seen.IsEmpty || sub.PendingNotificationMessages < 2) await Task.Delay(20, deadline.Token);
+            proxy.StallResponse = 4;
+            proxy.DropConnections();
+            await proxy.FaultReached.Task.WaitAsync(deadline.Token);
+            proxy.ResumeResponse.TrySetResult();
+            release.Set();
+            Assert.True(await recovered.Task.WaitAsync(deadline.Token));
+            while (seen.Count < 4) await Task.Delay(20, deadline.Token);
+            var samples = seen.ToArray();
+            Assert.Equal(samples.Distinct().Order().ToArray(), samples);
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public async Task DisconnectDuringRepublishUsesAnotherReconnectAttempt()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        var options = Options();
+        options.ReconnectMaxRetries = 2;
+        options.ReconnectInitialDelayMs = options.ReconnectMaxDelayMs = 200;
+        await using var client = new UaClient(proxy.Url, options);
+        await client.RunAsync();
+        var (sub, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => { }, 100);
+        var recovered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connected = new List<bool>();
+        client.StateChanged += state => { if (state == ClientState.Connected) connected.Add(client.IsConnected); };
+        client.SubscriptionsRecovered += lossless => recovered.TrySetResult(lossless);
+        proxy.StallResponse = 4;
+        proxy.CloseAtFault = true;
+        proxy.DropConnections();
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        proxy.StallResponse = int.MaxValue;
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(3, proxy.Accepted);
+        Assert.Equal(new[] { true }, connected);
+        Assert.True(sub.IsPublishing);
+        Assert.True((await client.ReadAsync(new NodeId(2258u)))!.StatusCode.IsGood);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ManualRestartAfterTerminalDisconnectStartsWithFreshSubscriptions(int retries)
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue, closeAtFault: true);
+        var options = Options();
+        options.ReconnectMaxRetries = retries;
+        await using var client = new UaClient(proxy.Url, options);
+        await client.RunAsync();
+        var (previous, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => { }, 100);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.StateChanged += state => { if (state == ClientState.Disconnected) stopped.TrySetResult(); };
+        proxy.StallResponse = 1;
+        proxy.DropConnections();
+        await stopped.Task.WaitAsync(TimeSpan.FromSeconds(6));
+        Assert.True(previous.IsSubscriptionDisposed);
+        proxy.StallResponse = int.MaxValue;
+        await client.RunAsync();
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (current, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => received.TrySetResult(), 100);
+        Assert.NotSame(previous, current);
+        await client.DeleteSubscriptionAsync(previous);
+        await received.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.True(current.IsPublishing);
+    }
+
+    [Fact]
+    public async Task LossInsideConnectedCallbackStartsAnotherRecovery()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        var options = Options();
+        options.ReconnectMaxRetries = 2;
+        await using var client = new UaClient(proxy.Url, options);
+        await client.RunAsync();
+        var connection = (UaConnection)typeof(UaClient).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        int completions = 0;
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.StateChanged += state =>
+        {
+            if (state == ClientState.Connected && Interlocked.Increment(ref completions) == 1)
+                connection.ReportConnectionFailure(new IOException("Disconnected during completion"));
+        };
+        client.SubscriptionsRecovered += _ => recovered.TrySetResult();
+        proxy.DropConnections();
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.Equal(3, proxy.Accepted);
+        Assert.True(client.IsConnected);
+        Assert.True((await client.ReadAsync(new NodeId(2258u)))!.StatusCode.IsGood);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(100)]
+    public async Task FailedBatchRollsBackNewItemsAndKeepsPreviousRegistration(int count)
+    {
+        await using var client = new UaClient(_server.EndpointUrl, Options());
+        await client.RunAsync();
+        var (sub, original) = await client.SubscribeAsync(new NodeId(2259u), (_, _, _) => { }, 100);
+        var nodes = Enumerable.Repeat(new NodeId(2258u), count).Append(new NodeId("NonexistentForTest", 2)).ToArray();
+        int leaked = 0;
+        var error = await Assert.ThrowsAsync<UaException>(() =>
+            client.SubscribeAsync(nodes, (_, _, _) => Interlocked.Increment(ref leaked), 100));
+        Assert.Equal(0x80340000u, error.StatusCode);
+        Assert.Equal(original, Assert.Single(sub.MonitoredItems).Key);
+        var sample = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (retry, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => sample.TrySetResult(), 100);
+        Assert.Same(sub, retry);
+        await sample.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(0, Volatile.Read(ref leaked));
+    }
+
+    [Fact]
+    public async Task CancelledBatchKeepsPreviouslyCommittedItems()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        await using var client = new UaClient(proxy.Url, Options());
+        await client.RunAsync();
+        var sub = await client.CreateSubscriptionAsync(1000);
+        sub.StopPublishing();
+        var original = await sub.AddMonitoredItemAsync(new NodeId(2259u));
+        using var cancellation = new CancellationTokenSource();
+        proxy.StallResponse = 8;
+        var pending = client.SubscribeAsync(Enumerable.Repeat(new NodeId(2258u), 101).ToArray(),
+            (_, _, _) => { }, 1000, cancellationToken: cancellation.Token);
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        cancellation.Cancel();
+        proxy.ResumeResponse.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(3)));
+        using var deadline = new CancellationTokenSource(3000);
+        while (proxy.ItemDeleteRequests < 2) await Task.Delay(10, deadline.Token);
+        Assert.Equal(original.ClientHandle, Assert.Single(sub.MonitoredItems).Key);
+        Assert.True((await client.DeleteMonitoredItemsAsync(sub, new[] { original.ClientHandle }))[0].IsGood);
+    }
+
+    [Fact]
+    public async Task DeleteWithLostResultCanBeRetriedAfterServerAlreadyDeletedSubscription()
+    {
+        await using var proxy = new UaFaultProxy(_server.EndpointUrl, int.MaxValue);
+        await using var client = new UaClient(proxy.Url, Options());
+        await client.RunAsync();
+        var sub = await client.CreateSubscriptionAsync(1000);
+        sub.StopPublishing();
+        proxy.StallResponse = 6;
+        using var cancellation = new CancellationTokenSource();
+        var pending = client.DeleteSubscriptionAsync(sub, cancellation.Token);
+        await proxy.FaultReached.Task.WaitAsync(TimeSpan.FromSeconds(4));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.False(sub.IsSubscriptionDisposed);
+        proxy.ResumeResponse.TrySetResult();
+        await client.DeleteSubscriptionAsync(sub);
+        Assert.True(sub.IsSubscriptionDisposed);
+        Assert.True(client.IsConnected);
+    }
+
+    [Fact]
+    public async Task DeletedItemReleasesItsCallbackWhileSubscriptionStaysActive()
+    {
+        await using var client = new UaClient(_server.EndpointUrl, Options());
+        await client.RunAsync();
+        var sub = await client.CreateSubscriptionAsync(1000);
+        sub.StopPublishing();
+        var callback = await AddAndRemoveCallbackAsync(client);
+        for (int i = 0; i < 5 && callback.IsAlive; i++)
+        {
+            await Task.Delay(20);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(callback.IsAlive);
+        Assert.Same(sub, await client.CreateSubscriptionAsync(1000));
+    }
+
+    private static async Task<WeakReference> AddAndRemoveCallbackAsync(UaClient client)
+    {
+        var target = new object();
+        DataChangeHandler callback = (_, _, _) => GC.KeepAlive(target);
+        var (subscription, id) = await client.SubscribeAsync(new NodeId(2258u), callback, 1000);
+        var results = await client.DeleteMonitoredItemsAsync(subscription, new uint[] { 0, id });
+        Assert.Equal(0x80420000u, results[0].Value);
+        Assert.True(results[1].IsGood);
+        return new WeakReference(callback);
+    }
+
+    [Fact]
+    public async Task RevisedIntervalsAreSharedAndCancelledDeletionCanBeRetried()
+    {
+        await using var client = new UaClient(_server.EndpointUrl, Options());
+        await client.RunAsync();
+        var (sub, _) = await client.SubscribeAsync(new NodeId(2258u), (_, _, _) => { }, 1);
+        Assert.True(sub.PublishingInterval > 1);
+        var (second, _) = await client.SubscribeAsync(new NodeId(2259u), (_, _, _, _, _) => { }, 1);
+        Assert.Same(sub, second);
+        Assert.Same(sub, await client.CreateSubscriptionAsync(1));
+        Assert.All(sub.MonitoredItems.Values, item => Assert.Equal(1, item.SamplingInterval));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.DeleteSubscriptionAsync(sub, new CancellationToken(true)));
+        Assert.False(sub.IsSubscriptionDisposed);
+        Assert.True(sub.IsPublishing);
+        Assert.Same(sub, await client.CreateSubscriptionAsync(1));
+        await client.DeleteSubscriptionAsync(sub);
+        Assert.True(sub.IsSubscriptionDisposed);
+        Assert.NotSame(sub, await client.CreateSubscriptionAsync(1));
+    }
+
+    [Fact]
     public async Task ConcurrentRunWaitsAndSecondaryCancellationDoesNotCancelOwner()
     {
         await using var proxy = new UaFaultProxy();
@@ -110,7 +351,7 @@ public class AuditLifecycleRegressionTests
         for (int attempt = 0; attempt < 2; attempt++)
         {
             await connection.DisconnectAsync();
-            Assert.True(await engine.ReconnectAsync(_server.EndpointUrl, _ => Task.FromResult<Subscription?>(null)));
+            Assert.True(await engine.ReconnectAsync(_server.EndpointUrl));
             Assert.Equal(session, connection.SessionId);
             var values = await connection.ReadAsync(new[] { new NodeId(2259u) });
             Assert.True(values![0].StatusCode.IsGood);

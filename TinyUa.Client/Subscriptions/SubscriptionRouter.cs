@@ -16,6 +16,7 @@ namespace TinyUa.Client.Subscriptions
 
         /// <summary>The session-level publish pump shared by all subscriptions on this connection.</summary>
         internal PublishEngine Engine { get; }
+        internal NodeId? SessionId => _connection.SessionId;
 
         internal SubscriptionRouter(UaConnection connection, TinyUa.Core.Logging.ILogger? logger = null)
         {

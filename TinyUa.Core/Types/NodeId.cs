@@ -53,8 +53,11 @@ namespace TinyUa.Core.Types
             NodeIdType.TwoByte => (byte)_numeric,
             NodeIdType.FourByte => (ushort)_numeric,
             NodeIdType.Numeric => (uint)_numeric,
+            NodeIdType.ByteString => ((byte[])_reference!).Clone(),
             _ => _reference
         };
+
+        internal void EncodeByteString(BinaryEncoder encoder) => encoder.WriteByteString((byte[])_reference!);
 
         /// <summary>
         /// Gets or sets the resolved namespace URI. Can be set externally via namespace table lookup.
@@ -146,7 +149,7 @@ namespace TinyUa.Core.Types
         {
             NodeIdType = NodeIdType.ByteString;
             NamespaceIndex = namespaceIndex;
-            _reference = identifier ?? throw new ArgumentNullException(nameof(identifier));
+            _reference = identifier?.Clone() ?? throw new ArgumentNullException(nameof(identifier));
             NamespaceUri = null;
             ServerIndex = 0;
         }

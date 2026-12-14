@@ -72,7 +72,7 @@ namespace TinyUa.Core.Binary
                     break;
                 case NodeIdType.ByteString:
                     encoder.WriteUInt16(nodeId.NamespaceIndex);
-                    encoder.WriteByteString((byte[]?)nodeId.Identifier);
+                    nodeId.EncodeByteString(encoder);
                     break;
                 case NodeIdType.Guid:
                     encoder.WriteUInt16(nodeId.NamespaceIndex);
@@ -165,6 +165,8 @@ namespace TinyUa.Core.Binary
     /// </summary>
     public static class VariantCodec
     {
+        private const int MaxDepth = 100;
+
         /// <summary>
         /// Encodes a <see cref="Variant"/> into the given <paramref name="encoder"/>.
         /// A null variant or one with <see cref="VariantType.Null"/> is encoded as a single null byte.
@@ -172,6 +174,15 @@ namespace TinyUa.Core.Binary
         /// <param name="encoder">The <see cref="BinaryEncoder"/> to write to.</param>
         /// <param name="variant">The <see cref="Variant"/> to encode, or null.</param>
         public static void Encode(BinaryEncoder encoder, Variant? variant)
+        {
+            if (encoder.VariantDepth >= MaxDepth)
+                throw new UaException(0x80080000, "Variant nesting limit exceeded.");
+            encoder.VariantDepth++;
+            try { EncodeValue(encoder, variant); }
+            finally { encoder.VariantDepth--; }
+        }
+
+        private static void EncodeValue(BinaryEncoder encoder, Variant? variant)
         {
             if (variant == null || variant.VariantType == VariantType.Null)
             {
@@ -184,9 +195,9 @@ namespace TinyUa.Core.Binary
             if (variant.IsArray)
             {
                 encodingByte |= 0x80;
-                if (variant.Dimensions != null && variant.Dimensions.Length > 0)
+                if (variant.Dimensions != null)
                 {
-                    ValidateDimensions(variant.Dimensions, ((Array)variant.Value!).Length);
+                    ValidateDimensions(variant.Dimensions, (variant.Value as Array)?.Length ?? 0);
                     encodingByte |= 0x40;
                 }
             }
@@ -196,7 +207,7 @@ namespace TinyUa.Core.Binary
             if (variant.IsArray)
             {
                 EncodeArrayValue(encoder, variant);
-                if (variant.Dimensions != null && variant.Dimensions.Length > 0)
+                if (variant.Dimensions != null)
                 {
                     encoder.WriteInt32(variant.Dimensions.Length);
                     foreach (var dim in variant.Dimensions)
@@ -343,6 +354,9 @@ namespace TinyUa.Core.Binary
                 case VariantType.StatusCode when array is Types.StatusCode[] asc:
                     foreach (var v in asc) encoder.WriteUInt32(v.Value);
                     return;
+                case VariantType.Variant:
+                    foreach (Variant? item in array) Encode(encoder, item);
+                    return;
             }
 
             foreach (var item in array)
@@ -357,6 +371,15 @@ namespace TinyUa.Core.Binary
         /// <param name="decoder">The <see cref="BinaryDecoder"/> to read from.</param>
         /// <returns>The decoded <see cref="Variant"/>.</returns>
         public static Variant Decode(BinaryDecoder decoder)
+        {
+            if (decoder.VariantDepth >= MaxDepth)
+                throw new UaException(0x80080000, "Variant nesting limit exceeded.");
+            decoder.VariantDepth++;
+            try { return DecodeValue(decoder); }
+            finally { decoder.VariantDepth--; }
+        }
+
+        private static Variant DecodeValue(BinaryDecoder decoder)
         {
             var encodingByte = decoder.ReadByte();
             var type = (VariantType)(encodingByte & 0x3F);
@@ -398,12 +421,12 @@ namespace TinyUa.Core.Binary
 
         private static void ValidateDimensions(int[] dimensions, int length)
         {
-            if (dimensions.Length == 0 || dimensions.Length > 32)
+            if (dimensions.Length < 2 || dimensions.Length > 32)
                 throw new UaException(0x80070000, "Invalid Variant dimension count.");
             long product = 1;
             foreach (int dimension in dimensions)
             {
-                if (dimension < 0 || (dimension != 0 && product > int.MaxValue / dimension))
+                if (dimension <= 0 || product > int.MaxValue / dimension)
                     throw new UaException(0x80070000, "Invalid Variant dimensions.");
                 product *= dimension;
             }
@@ -456,6 +479,10 @@ namespace TinyUa.Core.Binary
             // Typed fast paths: avoid Array.CreateInstance + boxed SetValue per element.
             switch (type)
             {
+                case VariantType.Variant:
+                    var values = new Variant[length];
+                    for (int i = 0; i < length; i++) values[i] = Decode(decoder);
+                    return values;
                 case VariantType.Boolean:
                     { var a = new bool[length]; for (int i = 0; i < length; i++) a[i] = decoder.ReadBoolean(); return a; }
                 case VariantType.SByte:

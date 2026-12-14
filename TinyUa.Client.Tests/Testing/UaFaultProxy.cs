@@ -16,11 +16,14 @@ internal sealed class UaFaultProxy : IAsyncDisposable
     private readonly Task _acceptLoop;
     private int _accepted;
     private int _writeRequests;
+    private int _itemDeleteRequests;
 
     internal string Url { get; }
     internal int Accepted => Volatile.Read(ref _accepted);
     internal int UnsecuredWriteRequests => Volatile.Read(ref _writeRequests);
+    internal int ItemDeleteRequests => Volatile.Read(ref _itemDeleteRequests);
     internal TaskCompletionSource<bool> FaultReached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal TaskCompletionSource ResumeResponse { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int StallResponse { get; set; }
     internal int ForwardPrefixBytes { get; set; }
     internal bool CloseAtFault { get; set; }
@@ -117,8 +120,13 @@ internal sealed class UaFaultProxy : IAsyncDisposable
             var frame = await ReadFrameAsync(source, ct);
             if (++count == StallResponse)
             {
-                await ApplyFaultAsync(destination, frame, ct);
-                return;
+                if (CloseAtFault || ForwardPrefixBytes != 0)
+                {
+                    await ApplyFaultAsync(destination, frame, ct);
+                    return;
+                }
+                FaultReached.TrySetResult(true);
+                await ResumeResponse.Task.WaitAsync(ct);
             }
             await destination.WriteAsync(frame, ct);
         }
@@ -129,11 +137,14 @@ internal sealed class UaFaultProxy : IAsyncDisposable
         while (!ct.IsCancellationRequested)
         {
             var frame = await ReadFrameAsync(source, ct);
-            // None-security, single-chunk WriteRequest: ns=0;i=673 follows the fixed header.
+            // None-security, single-chunk requests have the type id after the fixed header.
             if (frame.Length >= 28 && frame.AsSpan(0, 4).SequenceEqual("MSGF"u8)
-                && frame[24] == 1 && frame[25] == 0
-                && BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(26)) == 673)
-                Interlocked.Increment(ref _writeRequests);
+                && frame[24] == 1 && frame[25] == 0)
+            {
+                var typeId = BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(26));
+                if (typeId == 673) Interlocked.Increment(ref _writeRequests);
+                if (typeId == 781) Interlocked.Increment(ref _itemDeleteRequests);
+            }
             await destination.WriteAsync(frame, ct);
         }
     }

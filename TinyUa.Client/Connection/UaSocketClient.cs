@@ -591,6 +591,7 @@ namespace TinyUa.Client.Connection
                 ReturnEncoder(enc);
                 throw new TimeoutException("Timed out waiting for send lock");
             }
+            bool registered = false;
             try
             {
                 if (_stream == null)
@@ -600,6 +601,7 @@ namespace TinyUa.Client.Connection
                 {
                     _responseHandlers[requestId] = callback ?? (_ => Task.CompletedTask);
                     _callbacks[requestId] = tcs;
+                    registered = true;
                 }
 
                 await WriteMessageAsync(bodySegment, messageType, (uint)requestId).ConfigureAwait(false);
@@ -607,7 +609,7 @@ namespace TinyUa.Client.Connection
             }
             catch (Exception)
             {
-                if ((callback == null && onError == null) || _callbacks.TryRemove(requestId, out _))
+                if (!registered || _callbacks.TryRemove(requestId, out _))
                 {
                     _responseHandlers.TryRemove(requestId, out _);
                     throw;
@@ -842,6 +844,15 @@ namespace TinyUa.Client.Connection
                             else if (debugEnabled)
                             {
                                 _logger.LogDebug($"No callback found for request {msg.RequestId}");
+                            }
+                        }
+                        else if (message is AbortedMessage abort)
+                        {
+                            if (_callbacks.TryRemove(abort.RequestId, out var pending))
+                            {
+                                _responseHandlers.TryRemove(abort.RequestId, out _);
+                                pending.TrySetException(new UaException(abort.Status.Value,
+                                    $"Request {abort.RequestId} aborted: {abort.Reason}"));
                             }
                         }
                         else if (message is ErrorMessage err)

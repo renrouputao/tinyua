@@ -13,6 +13,197 @@ namespace TinyUa.Security.Tests;
 public class AuditCodecRegressionTests
 {
     [Fact]
+    public void ParallelWritesOfSharedDataValueAreByteIdentical()
+    {
+        var now = DateTime.UtcNow;
+        var value = new DataValue(new Variant(42), StatusCode.Bad)
+        {
+            SourceTimestamp = now, SourcePicoseconds = 123,
+            ServerTimestamp = now.AddSeconds(1), ServerPicoseconds = 456
+        };
+        var nodes = new[] { new WriteValue { NodeId = new NodeId(2258u), Value = value } };
+        WriteRequest Request() => new()
+        {
+            RequestHeader = new RequestHeader { Timestamp = now },
+            Parameters = new WriteParameters { NodesToWrite = nodes }
+        };
+        using var serial = new BinaryEncoder();
+        Request().Encode(serial);
+        var expected = serial.ToByteArray();
+        Parallel.For(0, 8, _ =>
+        {
+            var request = Request();
+            using var encoder = new BinaryEncoder();
+            for (int i = 0; i < 50_000; i++)
+            {
+                encoder.Reset();
+                request.Encode(encoder);
+                Assert.True(encoder.GetBuffer().AsSpan().SequenceEqual(expected));
+            }
+        });
+    }
+
+    [Fact]
+    public void OpaqueNodeIdOwnsItsIdentifier()
+    {
+        byte[] source = { 1, 2, 3 };
+        var key = new NodeId(source, 2);
+        var lookup = new Dictionary<NodeId, int> { [key] = 42 };
+        source[0] = 0;
+        Assert.IsType<byte[]>(key.Identifier)[1] = 0;
+        var original = new NodeId(new byte[] { 1, 2, 3 }, 2);
+        Assert.Equal(42, lookup[original]);
+        using var encoder = new BinaryEncoder();
+        NodeIdCodec.Encode(encoder, key);
+        Assert.Equal(original, NodeIdCodec.Decode(new BinaryDecoder(encoder.ToByteArray())));
+    }
+
+    [Fact]
+    public void DateTimeBoundariesMatchOpcf()
+    {
+        var epoch = DateTime.FromFileTimeUtc(0);
+        foreach (var time in new[] { DateTime.MinValue, epoch.AddYears(-101), epoch, epoch.AddTicks(1),
+                     DateTime.SpecifyKind(new DateTime(2026, 12, 14, 12, 30, 45), DateTimeKind.Unspecified),
+                     DateTime.UnixEpoch, DateTime.SpecifyKind(DateTime.MaxValue.AddTicks(-1), DateTimeKind.Utc), DateTime.MaxValue })
+        {
+            using var reference = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
+            reference.WriteDateTime(null, time);
+            using var encoder = new BinaryEncoder();
+            encoder.WriteDateTime(time);
+            Assert.Equal(reference.CloseAndReturnBuffer(), encoder.ToByteArray());
+            var expectedTime = time == DateTime.MaxValue ? DateTime.MaxValue
+                : time.Kind == DateTimeKind.Utc ? time : time.ToUniversalTime();
+            Assert.Equal(expectedTime <= epoch ? DateTime.MinValue : expectedTime,
+                new BinaryDecoder(encoder.ToByteArray()).ReadDateTime());
+        }
+        Assert.Equal(DateTime.MinValue, new BinaryDecoder(BitConverter.GetBytes(-1L)).ReadDateTime());
+        Assert.Equal(DateTime.MaxValue, new BinaryDecoder(BitConverter.GetBytes(long.MaxValue - 1)).ReadDateTime());
+    }
+
+    [Fact]
+    public void XmlExtensionAndNextFieldRoundTripWithOpcf()
+    {
+        var xml = new System.Xml.XmlDocument();
+        xml.LoadXml("<data>数据</data>");
+        using var reference = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
+        reference.WriteExtensionObject(null, new Opc.Ua.ExtensionObject(new Opc.Ua.ExpandedNodeId(12345u, 2), xml.DocumentElement));
+        reference.WriteInt32(null, 12345);
+        var decoder = new BinaryDecoder(reference.CloseAndReturnBuffer());
+        var extension = ExtensionObject.Decode(decoder);
+        Assert.Equal(2, extension.Encoding);
+        Assert.Equal(xml.OuterXml, Encoding.UTF8.GetString(extension.Body!));
+        Assert.Equal(12345, decoder.ReadInt32());
+        Assert.False(decoder.HasMore);
+        using var encoder = new BinaryEncoder();
+        extension.Encode(encoder);
+        encoder.WriteInt32(12345);
+        using var reader = new Opc.Ua.BinaryDecoder(encoder.ToByteArray(), Opc.Ua.ServiceMessageContext.GlobalContext);
+        Assert.Equal(xml.OuterXml, Assert.IsType<System.Xml.XmlElement>(reader.ReadExtensionObject(null).Body).OuterXml);
+        Assert.Equal(12345, reader.ReadInt32(null));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void NullExtensionBodyPreservesNextField(byte encoding)
+    {
+        using var encoder = new BinaryEncoder();
+        new ExtensionObject { Encoding = encoding }.Encode(encoder);
+        encoder.WriteInt32(12345);
+        var decoder = new BinaryDecoder(encoder.ToByteArray());
+        Assert.Null(ExtensionObject.Decode(decoder).Body);
+        Assert.Equal(12345, decoder.ReadInt32());
+        Assert.Throws<UaException>(() => new ExtensionObject { Encoding = 3 }.Encode(encoder));
+        Assert.Throws<UaException>(() => ExtensionObject.Decode(new BinaryDecoder(new byte[] { 0, 0, 3 })));
+    }
+
+    [Fact]
+    public void VariantArrayInteroperatesWithOpcf()
+    {
+        var array = new Variant?[] { new(123), new("abc"), null, new(new[] { 1, 2 }) };
+        using var encoder = new BinaryEncoder();
+        VariantCodec.Encode(encoder, new Variant(array));
+        using var reader = new Opc.Ua.BinaryDecoder(encoder.ToByteArray(), Opc.Ua.ServiceMessageContext.GlobalContext);
+        var reference = reader.ReadVariant(null);
+        var elements = Assert.IsType<Opc.Ua.Variant[]>(reference.Value);
+        Assert.Equal(123, elements[0].Value);
+        Assert.Equal("abc", elements[1].Value);
+        Assert.Null(elements[2].Value);
+        Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(elements[3].Value));
+        using var writer = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
+        writer.WriteVariant(null, reference);
+        var decoded = VariantCodec.Decode(new BinaryDecoder(writer.CloseAndReturnBuffer()));
+        var values = Assert.IsType<Variant[]>(decoded.Value);
+        Assert.Equal(123, values[0].Value);
+        Assert.Equal("abc", values[1].Value);
+        Assert.Equal(VariantType.Null, values[2].VariantType);
+        Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(values[3].Value));
+    }
+
+    [Fact]
+    public void NestedVariantArraysAndEmptyMatricesPreserveTheirWireShape()
+    {
+        using var encoder = new BinaryEncoder();
+        VariantCodec.Encode(encoder, new Variant(new Variant[,] { { new(Array.Empty<Variant>()), new(1) } }));
+        var decoded = VariantCodec.Decode(new BinaryDecoder(encoder.ToByteArray()));
+        Assert.Equal(new[] { 1, 2 }, decoded.Dimensions);
+        Assert.Empty(Assert.IsType<Variant[]>(Assert.IsType<Variant[]>(decoded.Value)[0].Value));
+        encoder.Reset();
+        VariantCodec.Encode(encoder, new Variant(new int[0, 2]));
+        Assert.Equal(new byte[] { 0x86, 0, 0, 0, 0 }, encoder.ToByteArray());
+        foreach (var dimensions in new[] { new[] { 2 }, new[] { 0, 2 } })
+        {
+            var array = new int[dimensions[0]];
+            Assert.Throws<UaException>(() => VariantCodec.Encode(encoder, new Variant(array) { Dimensions = dimensions }));
+            encoder.Reset();
+            encoder.WriteByte(0xC6);
+            encoder.WriteInt32(array.Length);
+            foreach (var value in array) encoder.WriteInt32(value);
+            encoder.WriteInt32(dimensions.Length);
+            foreach (var dimension in dimensions) encoder.WriteInt32(dimension);
+            Assert.Throws<UaException>(() => VariantCodec.Decode(new BinaryDecoder(encoder.ToByteArray())));
+        }
+    }
+
+    [Fact]
+    public void VariantNestingLimitResetsAfterCodecErrors()
+    {
+        using var encoder = new BinaryEncoder();
+        var items = new Variant[1];
+        items[0] = new Variant(items);
+        Assert.Throws<UaException>(() => VariantCodec.Encode(encoder, items[0]));
+        var decoder = new BinaryDecoder(encoder.ToByteArray().Append((byte)0).ToArray());
+        Assert.Throws<UaException>(() => VariantCodec.Decode(decoder));
+        Assert.Equal(VariantType.Null, VariantCodec.Decode(decoder).VariantType);
+        encoder.Reset();
+        VariantCodec.Encode(encoder, new Variant(42));
+        Assert.Equal(42, VariantCodec.Decode(new BinaryDecoder(encoder.ToByteArray())).Value);
+    }
+
+    [Fact]
+    public void MonitoringParametersCarryFilterAndQueueSettings()
+    {
+        using var filter = new BinaryEncoder();
+        filter.WriteUInt32(1);
+        filter.WriteUInt32(1);
+        filter.WriteDouble(0.5);
+        using var encoder = new BinaryEncoder();
+        new MonitoringParameters
+        {
+            Filter = new ExtensionObject(new NodeId(724u), filter.ToByteArray()),
+            QueueSize = 9, DiscardOldest = false
+        }.Encode(encoder);
+        using var reader = new Opc.Ua.BinaryDecoder(encoder.ToByteArray(), Opc.Ua.ServiceMessageContext.GlobalContext);
+        var parameters = new Opc.Ua.MonitoringParameters();
+        parameters.Decode(reader);
+        var decoded = Assert.IsType<Opc.Ua.DataChangeFilter>(parameters.Filter.Body);
+        Assert.Equal(0.5, decoded.DeadbandValue);
+        Assert.Equal(9u, parameters.QueueSize);
+        Assert.False(parameters.DiscardOldest);
+    }
+
+    [Fact]
     public void NullArrayPreservesItsTypeAndNullLength()
     {
         byte[] bytes = { 0x86, 255, 255, 255, 255 };

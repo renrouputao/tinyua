@@ -7,6 +7,19 @@ namespace TinyUa.Client.Tests;
 
 public class AuditSubscriptionRegressionTests
 {
+    [Theory]
+    [InlineData(0u, 42)]
+    [InlineData(0x40000000u, 0)]
+    [InlineData(0x80000000u, 0)]
+    public void TypedReadsRequireGoodStatusAndMatchingType(uint status, int expected)
+    {
+        var result = new ReadResult { StatusCode = new StatusCode(status), DataValue = new DataValue(42) };
+        Assert.Equal(expected, UaClient.ExtractValue<int>(result));
+        Assert.Null(UaClient.ExtractValue<string>(result));
+        Assert.Equal(0, UaClient.ExtractValue<int>(null));
+        Assert.Equal(42, result.DataValue.Value!.Value);
+    }
+
     [Fact]
     public void KeepAliveDoesNotAdvanceOrAcknowledgeDataSequence()
     {
@@ -102,7 +115,7 @@ public class AuditSubscriptionRegressionTests
             NotificationMessage = new NotificationMessage
             {
                 SequenceNumber = sequence,
-                NotificationData = new() { new ExtensionObject { TypeId = new NodeId(811u) } }
+                NotificationData = new() { new ExtensionObject(new NodeId(811u), new byte[8]) }
             }
         }
     };

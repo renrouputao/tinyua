@@ -34,8 +34,11 @@ namespace TinyUa.Transport
         }
     }
 
+    internal sealed record AbortedMessage(uint RequestId, StatusCode Status, string? Reason);
+
     internal class SecureConnection
     {
+        private const uint RolloverThreshold = uint.MaxValue - 1024;
         // The negotiated chunk size limits one packet, but an unbounded stream of intermediate
         // chunks could still retain arbitrary memory before a final chunk arrives.
         private const int MaxIncomingChunkCount = 1024;
@@ -311,12 +314,8 @@ namespace TinyUa.Transport
 
         private uint NextSequenceNumber()
         {
-            // OPC UA Part 6: the sender must roll over to a value below 1024 before exceeding
-            // 4294966271 (0xFFFFFBFF). Receivers accept a single wrap from >(max-1024) to <1024.
-            const uint maxSequenceNumber = 4294966271;
-            _sequenceNumber++;
-            if (_sequenceNumber > maxSequenceNumber)
-                _sequenceNumber = 1;
+            // Legacy sequence numbers may wrap only after crossing the receiver's threshold.
+            _sequenceNumber = _sequenceNumber > RolloverThreshold ? 1 : _sequenceNumber + 1;
             return _sequenceNumber;
         }
 
@@ -512,6 +511,14 @@ namespace TinyUa.Transport
         private object? Receive(MessageChunk chunk)
         {
             CheckIncomingChunk(chunk);
+            if (chunk.MessageHeader.ChunkType == ChunkType.Abort)
+            {
+                _incomingParts.Clear();
+                _incomingMessageSize = 0;
+                var error = ErrorMessage.Decode(new BinaryDecoder(chunk.Body));
+                return new AbortedMessage(chunk.SequenceHeader.RequestId, error.Error, error.Reason);
+            }
+
             if (_incomingParts.Count >= _receiveChunkLimit
                 || chunk.Body.Length > _receiveMessageLimit - _incomingMessageSize)
             {
@@ -525,14 +532,6 @@ namespace TinyUa.Transport
 
             if (chunk.MessageHeader.ChunkType == ChunkType.Intermediate)
             {
-                return null;
-            }
-
-            if (chunk.MessageHeader.ChunkType == ChunkType.Abort)
-            {
-                var error = ErrorMessage.Decode(new BinaryDecoder(chunk.Body));
-                _incomingParts.Clear();
-                _incomingMessageSize = 0;
                 return null;
             }
 
@@ -570,11 +569,10 @@ namespace TinyUa.Transport
             {
                 // A valid peer sequence number must be strictly greater than the last one,
                 // except for a single permitted rollover near uint.MaxValue (OPC UA Part 6).
-                const uint minSequenceNumber = uint.MaxValue - 1024;
                 const uint maxRolloverSequenceNumber = 1024;
 
                 bool isIncreasing = seqNum > _peerSequenceNumber.Value;
-                bool isWrap = _peerSequenceNumber.Value > minSequenceNumber
+                bool isWrap = _peerSequenceNumber.Value > RolloverThreshold
                     && seqNum < maxRolloverSequenceNumber;
 
                 if (!isIncreasing && !isWrap)

@@ -62,6 +62,8 @@ namespace TinyUa.Core.Binary
         /// </summary>
         public int Position => _position;
 
+        internal int VariantDepth { get; set; }
+
         /// <summary>
         /// Gets the total number of bytes written so far.
         /// </summary>
@@ -305,15 +307,11 @@ namespace TinyUa.Core.Binary
 
         private static long ToWinFileTime(DateTime value)
         {
-            const long epochDiff = 116444736000000000L;
-
-            if (value == DateTime.MinValue)
-                return 0;
-
-            if (value.Kind == DateTimeKind.Local)
-                value = value.ToUniversalTime();
-
-            return value.Ticks - DateTime.UnixEpoch.Ticks + epochDiff;
+            if (value == DateTime.MaxValue) return long.MaxValue;
+            var universal = value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();
+            if (universal.Ticks <= DateTime.FromFileTimeUtc(0).Ticks) return 0;
+            if (universal == DateTime.MaxValue) return long.MaxValue;
+            return universal.ToFileTimeUtc();
         }
 
         /// <summary>
