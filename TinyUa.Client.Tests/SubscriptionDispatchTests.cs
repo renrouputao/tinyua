@@ -246,6 +246,7 @@ public class SubscriptionDispatchTests
             Parameters = new PublishResult
             {
                 SubscriptionId = 1,
+                AvailableSequenceNumbers = [sequenceNumber],
                 NotificationMessage = new NotificationMessage
                 {
                     SequenceNumber = sequenceNumber,

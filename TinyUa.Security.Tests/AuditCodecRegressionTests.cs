@@ -138,7 +138,7 @@ public class AuditCodecRegressionTests
         var epoch = DateTime.FromFileTimeUtc(0);
         foreach (var time in new[] { DateTime.MinValue, epoch.AddYears(-101), epoch, epoch.AddTicks(1),
                      DateTime.SpecifyKind(new DateTime(2026, 12, 14, 12, 30, 45), DateTimeKind.Unspecified),
-                     DateTime.UnixEpoch, DateTime.SpecifyKind(DateTime.MaxValue.AddTicks(-1), DateTimeKind.Utc), DateTime.MaxValue })
+                     DateTime.UnixEpoch, DateTime.SpecifyKind(DateTime.MaxValue.AddSeconds(-1), DateTimeKind.Utc), DateTime.MaxValue })
         {
             using var reference = new Opc.Ua.BinaryEncoder(Opc.Ua.ServiceMessageContext.GlobalContext);
             reference.WriteDateTime(null, time);
@@ -350,15 +350,15 @@ public class AuditCodecRegressionTests
         wire.WriteByte(bytes[0]);
         VariantCodec.Encode(wire, new Variant(42));
         if ((mask & 1) != 0) wire.WriteDateTime(source);
-        if ((mask & 4) != 0) wire.WriteUInt16(123);
+        if ((mask & 5) == 5) wire.WriteUInt16(123);
         if ((mask & 2) != 0) wire.WriteDateTime(source.AddSeconds(1));
-        if ((mask & 8) != 0) wire.WriteUInt16(456);
+        if ((mask & 10) == 10) wire.WriteUInt16(456);
         Assert.Equal(wire.ToByteArray(), bytes);
         var actual = DataValue.Decode(new BinaryDecoder(wire.ToByteArray()));
         Assert.Equal(expected.SourceTimestamp, actual.SourceTimestamp);
         Assert.Equal(expected.ServerTimestamp, actual.ServerTimestamp);
-        Assert.Equal(expected.SourcePicoseconds, actual.SourcePicoseconds);
-        Assert.Equal(expected.ServerPicoseconds, actual.ServerPicoseconds);
+        Assert.Equal(expected.SourceTimestamp.HasValue ? expected.SourcePicoseconds : null, actual.SourcePicoseconds);
+        Assert.Equal(expected.ServerTimestamp.HasValue ? expected.ServerPicoseconds : null, actual.ServerPicoseconds);
         // OPCF normalizes picoseconds when the corresponding timestamp is absent.
         if (((mask & 4) == 0 || (mask & 1) != 0) && ((mask & 8) == 0 || (mask & 2) != 0))
         {

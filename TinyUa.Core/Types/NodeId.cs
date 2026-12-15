@@ -69,6 +69,26 @@ namespace TinyUa.Core.Types
         /// </summary>
         public uint ServerIndex { get; internal set; }
 
+        /// <summary>Server URI from the ExpandedNodeId text form, pending server table resolution.</summary>
+        public string? ServerUri { get; private set; }
+
+        /// <summary>Resolves an svu identifier using the target server's ServerArray.</summary>
+        public ExpandedNodeId ResolveServerUri(IReadOnlyList<string> serverArray)
+        {
+            ArgumentNullException.ThrowIfNull(serverArray);
+            var mapped = new ExpandedNodeId();
+            mapped.SetFrom(this);
+            if (ServerUri == null) return mapped;
+            for (int i = 0; i < serverArray.Count; i++)
+            {
+                if (!string.Equals(ServerUri, serverArray[i], StringComparison.Ordinal)) continue;
+                mapped.ServerIndex = (uint)i;
+                mapped.ServerUri = null;
+                return mapped;
+            }
+            throw new ArgumentException("Server URI was not found in ServerArray.", nameof(serverArray));
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="NodeId"/> class as a null / zero-value NodeId
         /// (TwoByte encoding, identifier 0, namespace index 0).
@@ -167,6 +187,7 @@ namespace TinyUa.Core.Types
 
             ushort ns = 0;
             uint serverIndex = 0;
+            string? serverUri = null;
             string? namespaceUri = null;
             var remaining = value;
             while (true)
@@ -174,8 +195,11 @@ namespace TinyUa.Core.Types
                 int separator = remaining.IndexOf(';');
                 if (remaining.StartsWith("ns=", StringComparison.Ordinal) && separator >= 0)
                     ns = ushort.Parse(remaining.AsSpan(3, separator - 3));
-                else if (remaining.StartsWith("srv=", StringComparison.Ordinal) && separator >= 0)
+                else if (separator >= 0 && (remaining.StartsWith("svr=", StringComparison.Ordinal)
+                    || remaining.StartsWith("srv=", StringComparison.Ordinal)))
                     serverIndex = uint.Parse(remaining.AsSpan(4, separator - 4));
+                else if (remaining.StartsWith("svu=", StringComparison.Ordinal) && separator >= 0)
+                    serverUri = Uri.UnescapeDataString(remaining.Substring(4, separator - 4));
                 else if (remaining.StartsWith("nsu=", StringComparison.Ordinal) && separator >= 0)
                     namespaceUri = Uri.UnescapeDataString(remaining.Substring(4, separator - 4));
                 else break;
@@ -194,6 +218,7 @@ namespace TinyUa.Core.Types
             };
             result.NamespaceUri = namespaceUri;
             result.ServerIndex = serverIndex;
+            result.ServerUri = serverUri;
             return result;
         }
 
@@ -217,7 +242,7 @@ namespace TinyUa.Core.Types
         /// <returns><c>true</c> if the NodeId is null (zero; empty; etc.) in the context of its type; otherwise <c>false</c>.</returns>
         public bool IsNull()
         {
-            if (NamespaceIndex != 0)
+            if (NamespaceIndex != 0 || NamespaceUri != null || ServerIndex != 0 || ServerUri != null)
                 return false;
 
             return NodeIdType switch
@@ -238,7 +263,12 @@ namespace TinyUa.Core.Types
         {
             var parts = new System.Collections.Generic.List<string>();
 
-            if (NamespaceIndex != 0)
+            if (ServerUri != null)
+                parts.Add($"svu={Uri.EscapeDataString(ServerUri)}");
+            else if (ServerIndex > 0)
+                parts.Add($"svr={ServerIndex}");
+
+            if (NamespaceIndex != 0 && string.IsNullOrEmpty(NamespaceUri))
                 parts.Add($"ns={NamespaceIndex}");
 
             var idStr = NodeIdType switch
@@ -251,10 +281,7 @@ namespace TinyUa.Core.Types
             };
 
 
-            if (ServerIndex > 0)
-                parts.Add($"srv={ServerIndex}");
-
-            if (!string.IsNullOrEmpty(NamespaceUri))
+            if (!string.IsNullOrEmpty(NamespaceUri) && NamespaceUri != "http://opcfoundation.org/UA/")
                 parts.Add($"nsu={Uri.EscapeDataString(NamespaceUri)}");
 
             parts.Add(idStr);
@@ -272,8 +299,8 @@ namespace TinyUa.Core.Types
             if (other is null)
                 return false;
 
-            if (NamespaceIndex != other.NamespaceIndex || NodeIdType != other.NodeIdType
-                || NamespaceUri != other.NamespaceUri || ServerIndex != other.ServerIndex)
+            if (ComparableNamespace != other.ComparableNamespace || ComparableType != other.ComparableType
+                || NamespaceUri != other.NamespaceUri || ServerIndex != other.ServerIndex || ServerUri != other.ServerUri)
                 return false;
 
             return NodeIdType switch
@@ -308,8 +335,11 @@ namespace TinyUa.Core.Types
                 NodeIdType.ByteString => ByteHash((byte[])_reference!),
                 _ => _reference?.GetHashCode() ?? 0
             };
-            return HashCode.Combine(NamespaceIndex, NodeIdType, identifierHash, NamespaceUri, ServerIndex);
+            return HashCode.Combine(ComparableNamespace, ComparableType, identifierHash, NamespaceUri, ServerIndex, ServerUri);
         }
+
+        private ushort ComparableNamespace => string.IsNullOrEmpty(NamespaceUri) ? NamespaceIndex : (ushort)0;
+        private NodeIdType ComparableType => NodeIdType <= NodeIdType.Numeric ? NodeIdType.Numeric : NodeIdType;
 
         /// <summary>
         /// Compares the current NodeId with another NodeId.
@@ -321,7 +351,7 @@ namespace TinyUa.Core.Types
             if (other is null)
                 return 1;
 
-            int result = NamespaceIndex.CompareTo(other.NamespaceIndex);
+            int result = ComparableNamespace.CompareTo(other.ComparableNamespace);
             if (result != 0)
                 return result;
 
@@ -329,7 +359,9 @@ namespace TinyUa.Core.Types
             if (result != 0) return result;
             result = ServerIndex.CompareTo(other.ServerIndex);
             if (result != 0) return result;
-            result = NodeIdType.CompareTo(other.NodeIdType);
+            result = string.Compare(ServerUri, other.ServerUri, StringComparison.Ordinal);
+            if (result != 0) return result;
+            result = ComparableType.CompareTo(other.ComparableType);
             if (result != 0) return result;
             return NodeIdType switch
             {
@@ -356,6 +388,7 @@ namespace TinyUa.Core.Types
             _reference = other._reference;
             NamespaceUri = other.NamespaceUri;
             ServerIndex = other.ServerIndex;
+            ServerUri = other.ServerUri;
         }
 
         /// <summary>

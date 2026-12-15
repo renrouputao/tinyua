@@ -30,6 +30,7 @@ namespace TinyUa.Core.Security
         public byte[]? SenderCertificate { get; protected set; }
 
         public byte[]? ReceiverThumbprint { get; protected set; }
+        internal byte[]? ReceiverCertificate { get; private protected set; }
 
         public virtual int NonceLength => 0;
 

@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using TinyUa.Core.Binary;
 using TinyUa.Core.Logging;
 using TinyUa.Core.Security;
+using TinyUa.Core.Security.Cryptography;
 using TinyUa.Core.Types;
 
 namespace TinyUa.Transport
@@ -27,7 +28,9 @@ namespace TinyUa.Transport
 
         internal void ReleaseBody()
         {
-            _bodyLease?.Dispose();
+            if (_bodyLease == null) return;
+            Body = ArraySegment<byte>.Empty;
+            _bodyLease.Dispose();
             _bodyLease = null;
         }
 
@@ -75,6 +78,9 @@ namespace TinyUa.Transport
             Body = body ?? Array.Empty<byte>();
         }
 
+        internal static MessageChunk FromWritePage(SecurityPolicy policy, ArraySegment<byte> data, bool final)
+            => new(policy, chunkType: final ? ChunkType.Single : ChunkType.Intermediate) { Body = data };
+
         internal static MessageChunk FromBinary(SecurityPolicy securityPolicy, BinaryDecoder decoder)
         {
             var header = Header.Decode(decoder);
@@ -97,7 +103,19 @@ namespace TinyUa.Transport
             }
             else if (header.IsSecureOpen)
             {
-                securityHeader = AsymmetricAlgorithmHeader.Decode(decoder);
+                var asymmetric = AsymmetricAlgorithmHeader.Decode(decoder);
+                if (asymmetric.SecurityPolicyUri != securityPolicy.Uri)
+                    throw new UaException(0x80550000, "OpenSecureChannel security policy mismatch.");
+                if (securityPolicy.SecurityMode != MessageSecurityMode.None)
+                {
+                    if (asymmetric.SenderCertificate is not { Length: > 0 } sender ||
+                        securityPolicy.ReceiverCertificate == null || !sender.AsSpan().StartsWith(securityPolicy.ReceiverCertificate) ||
+                        !SHA1.HashData(securityPolicy.SenderCertificate!).AsSpan().SequenceEqual(asymmetric.ReceiverCertificateThumbprint))
+                        throw new UaException(0x80120000, "OpenSecureChannel certificate mismatch.");
+                }
+                else if (asymmetric.SenderCertificate is { Length: > 0 } || asymmetric.ReceiverCertificateThumbprint is { Length: > 0 })
+                    throw new UaException(0x80120000, "Unexpected certificate for None.");
+                securityHeader = asymmetric;
                 crypto = securityPolicy.AsymmetricCryptography;
             }
             else
@@ -124,7 +142,7 @@ namespace TinyUa.Transport
         internal static void DecryptInto(MessageChunk chunk, BinaryDecoder decoder, bool poolIntermediate = false)
         {
             if (decoder.Remaining <= 0)
-                return;
+                throw new UaException(0x80130000, "Missing channel sequence header.");
 
             var crypto = chunk.Cryptography;
             if (crypto.RemoteSignatureSize == 0)
@@ -142,12 +160,26 @@ namespace TinyUa.Transport
                 throw new CryptographicException(
                     $"Ciphertext ({decoder.Remaining} bytes) is shorter than signature size ({crypto.RemoteSignatureSize} bytes) — truncated or forged frame");
 
-            var decrypted = crypto.Decrypt(decoder.ReadRemainingSpan());
+            var ciphertext = decoder.ReadRemainingSpan();
+            BufferLease? lease = null;
+            byte[]? owned = null;
             try
             {
+                // For intermediate MSG chunks the verified plaintext itself can
+                // serve as the reassembly page. Keep padding and MAC out of Body.
+                if (poolIntermediate && chunk.MessageHeader.ChunkType == ChunkType.Intermediate
+                    && crypto is AesCryptography aes)
+                {
+                    lease = BufferLease.Rent(ciphertext.Length, BufferSensitivity.Sensitive);
+                    lease.Length = ciphertext.Length;
+                    aes.DecryptInto(ciphertext, lease.Span);
+                }
+                else owned = crypto.Decrypt(ciphertext);
+                var decrypted = lease?.Array ?? owned!;
+                int length = lease?.Length ?? decrypted.Length;
                 int sigLen = crypto.RemoteSignatureSize;
-                var plaintext = decrypted.AsSpan(0, decrypted.Length - sigLen);
-                var signature = decrypted.AsSpan(decrypted.Length - sigLen);
+                var plaintext = decrypted.AsSpan(0, length - sigLen);
+                var signature = decrypted.AsSpan(length - sigLen, sigLen);
 
                 var headerBytes = EncodeHeaderToBytes(chunk.MessageHeader);
                 var securityBytes = EncodeSecurityHeaderToBytes(chunk.SecurityHeader);
@@ -156,9 +188,19 @@ namespace TinyUa.Transport
                 int padSize = crypto.GetPaddingSize(plaintext);
                 var bodyDecoder = new BinaryDecoder(decrypted, 0, plaintext.Length - padSize);
                 chunk.SequenceHeader = SequenceHeader.Decode(bodyDecoder);
-                chunk.CaptureBody(bodyDecoder, poolIntermediate);
+                if (lease == null) chunk.CaptureBody(bodyDecoder, poolIntermediate);
+                else
+                {
+                    chunk.Body = lease.Segment.Slice(bodyDecoder.Position, bodyDecoder.Remaining);
+                    chunk._bodyLease = lease;
+                    lease = null;
+                }
             }
-            finally { CryptographicOperations.ZeroMemory(decrypted); }
+            finally
+            {
+                lease?.Dispose();
+                if (owned != null) CryptographicOperations.ZeroMemory(owned);
+            }
         }
 
         internal byte[] ToBinary()

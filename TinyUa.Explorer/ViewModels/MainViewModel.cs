@@ -372,7 +372,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         try
         {
             var (parsedValue, variantType) = await ParseWriteValueAsync(SelectedNode.NodeId, WriteValue);
-            await _client.WriteAsync(SelectedNode.NodeId, parsedValue);
+            await _client.WriteValueCheckedAsync(SelectedNode.NodeId, parsedValue);
             StatusText = $"Written: {WriteValue} ({variantType})";
             await LoadAttributesAsync(SelectedNode);
         }

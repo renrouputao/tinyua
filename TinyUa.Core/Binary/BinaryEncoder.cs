@@ -13,6 +13,28 @@ namespace TinyUa.Core.Binary
     {
         private byte[] _buffer;
         private int _position;
+        private int _pageSize;
+        private int _prefix;
+        internal ChunkedWriteBuffer? WritePages { get; private set; }
+
+        // Only enabled for the transport's WriteRequest encoder. Normal encoders
+        // retain their contiguous GetBuffer/ToByteArray contract.
+        internal void EnableWritePages(int pageSize, int prefix)
+        {
+            if (pageSize is > 0 and <= 1024 * 1024)
+            {
+                _pageSize = pageSize;
+                _prefix = prefix;
+            }
+        }
+
+        internal void FlushWritePages()
+        {
+            if (WritePages == null) return;
+            WritePages.Append(_buffer.AsSpan(_prefix, _position - _prefix));
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _position));
+            _position = _prefix = 0;
+        }
 
         /// <summary>
         /// Initializes a new <see cref="BinaryEncoder"/> with a default initial capacity of 256 bytes.
@@ -261,6 +283,13 @@ namespace TinyUa.Core.Binary
             }
 
             WriteInt32(value.Length);
+            if (_pageSize != 0 && value.Length >= 64 * 1024 && value.Length >= _pageSize)
+            {
+                WritePages ??= new ChunkedWriteBuffer(_pageSize);
+                FlushWritePages();
+                WritePages.Append(value);
+                return;
+            }
             if (value.Length > 0)
             {
                 EnsureCapacity(value.Length);
@@ -330,7 +359,7 @@ namespace TinyUa.Core.Binary
             if (value == DateTime.MaxValue) return long.MaxValue;
             var universal = value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime();
             if (universal.Ticks <= DateTime.FromFileTimeUtc(0).Ticks) return 0;
-            if (universal == DateTime.MaxValue) return long.MaxValue;
+            if (universal.Ticks >= DateTime.MaxValue.Ticks - TimeSpan.TicksPerSecond + 1) return long.MaxValue;
             return universal.ToFileTimeUtc();
         }
 
@@ -380,6 +409,9 @@ namespace TinyUa.Core.Binary
 
         internal void Clear()
         {
+            WritePages?.Dispose();
+            WritePages = null;
+            _pageSize = _prefix = 0;
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(_buffer.AsSpan(0, _position));
             _position = 0;
         }
@@ -387,7 +419,8 @@ namespace TinyUa.Core.Binary
         /// <summary>Resets the write position without reallocating the internal buffer.</summary>
         public void Reset()
         {
-            _position = 0;
+            if (_pageSize != 0) Clear();
+            else _position = 0;
         }
 
         /// <summary>
@@ -395,7 +428,7 @@ namespace TinyUa.Core.Binary
         /// </summary>
         public void Dispose()
         {
-
+            if (_pageSize != 0) Clear();
         }
     }
 }

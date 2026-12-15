@@ -120,6 +120,7 @@ public class AuditSubscriptionRegressionTests
     {
         Parameters = new PublishResult
         {
+            AvailableSequenceNumbers = [sequence],
             NotificationMessage = new NotificationMessage
             {
                 SequenceNumber = sequence,

@@ -46,6 +46,7 @@ public sealed class SubscriptionRecoveryTests
             Parameters = new PublishResult
             {
                 SubscriptionId = 1,
+                AvailableSequenceNumbers = [sequence],
                 NotificationMessage = new NotificationMessage
                 {
                     SequenceNumber = sequence,
@@ -53,6 +54,46 @@ public sealed class SubscriptionRecoveryTests
                 }
             }
         };
+    }
+
+    [Fact]
+    public async Task ReplayContinuesPastOneThousandUntilTheServerEndsHistory()
+    {
+        await using var connection = new UaConnection();
+        int requests = 0;
+        var router = new Router(connection)
+        {
+            Replay = (_, seq, _) =>
+            {
+                requests++;
+                if (seq == 1002) throw new UaException(0x807B0000);
+                return Task.FromResult(Sample(seq, 1, (int)seq).Parameters.NotificationMessage);
+            }
+        };
+        var registry = new SubscriptionRegistry();
+        using var sub = NewSubscription(router, 1);
+        registry.Add(sub);
+        using var engine = new ReconnectEngine(connection, new UaClientOptions(), subscriptions: registry);
+        Assert.True(await engine.RecoverSubscriptionsAsync(true, default).WaitAsync(Deadline));
+        Assert.Equal(1002, requests);
+        Assert.Equal(1001, sub.NotificationCount);
+        Assert.Equal(1002u, sub.NextRepublishSequence);
+        sub.Invalidate();
+    }
+
+    [Fact]
+    public async Task EmptyRetransmissionListAdvancesCursorWithoutAck()
+    {
+        await using var connection = new UaConnection();
+        using var sub = NewSubscription(new Router(connection), 1);
+        var message = Sample(1, 1, 11);
+        message.Parameters.AvailableSequenceNumbers = [];
+        sub.HandlePublishResponse(message);
+        Assert.Empty(sub.TakeAcknowledgements());
+        Assert.Equal(2u, sub.NextRepublishSequence);
+        sub.HandlePublishResponse(Sample(2, 1, 22));
+        Assert.Equal(new uint[] { 2 }, sub.TakeAcknowledgements());
+        sub.Invalidate();
     }
 
     [Fact]

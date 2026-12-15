@@ -328,7 +328,7 @@ namespace TinyUa.Client.Services
                 NodeIdCodec.Encode(encoder, new NodeId(324, 0));
                 encoder.WriteByte(1);
                 var bodyEncoder = new BinaryEncoder();
-                bodyEncoder.WriteString(UserIdentity.PolicyId ?? "open");
+                bodyEncoder.WriteString(UserIdentity.PolicyId);
                 bodyEncoder.WriteString(UserIdentity.Username);
                 bodyEncoder.WriteByteString(UserIdentity.Password);
                 bodyEncoder.WriteString(UserIdentity.EncryptionAlgorithm);
@@ -339,7 +339,7 @@ namespace TinyUa.Client.Services
                 NodeIdCodec.Encode(encoder, new NodeId(327, 0));
                 encoder.WriteByte(1);
                 var bodyEncoder = new BinaryEncoder();
-                bodyEncoder.WriteString(UserIdentity.PolicyId ?? "open");
+                bodyEncoder.WriteString(UserIdentity.PolicyId);
                 bodyEncoder.WriteByteString(UserIdentity.IssuedId);
                 encoder.WriteByteString(bodyEncoder.ToByteArray());
             }

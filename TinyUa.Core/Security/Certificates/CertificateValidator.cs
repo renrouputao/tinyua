@@ -1,110 +1,66 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using TinyUa.Core.Types;
 
-namespace TinyUa.Core.Security.Certificates
+namespace TinyUa.Core.Security.Certificates;
+
+internal static class CertificateValidator
 {
-    internal enum CertificateValidationMode
+    // UA encodes a leaf followed by zero or more concatenated DER issuer certificates.
+    internal static X509Certificate2Collection ParseChain(byte[] data)
     {
-        None = 0,
-
-        Basic = 1,
-
-        /// <summary>
-        /// Extends <see cref="Basic"/> with X509 chain building. Validates that intermediate
-        /// certificates are cryptographically consistent (no forged intermediates) and that all
-        /// certs in the chain are within their validity period. Unknown root authorities are
-        /// allowed (common in OPC UA, which uses custom CAs). CRL revocation is not checked.
-        /// </summary>
-        Standard = 2
+        var certificates = new X509Certificate2Collection();
+        try
+        {
+            var reader = new AsnReader(data, AsnEncodingRules.DER);
+            while (reader.HasData)
+                certificates.Add(new X509Certificate2(reader.ReadEncodedValue().Span));
+            if (certificates.Count == 0) throw new CryptographicException("Missing server certificate.");
+            return certificates;
+        }
+        catch
+        {
+            foreach (var cert in certificates) cert.Dispose();
+            throw;
+        }
     }
 
-    internal sealed class CertificateValidator
+    internal static void ValidateChain(X509Certificate2 leaf, X509Certificate2Collection issuers,
+        X509Certificate2Collection trusted, bool hasTrustCallback, bool checkRevocation)
     {
-        internal CertificateValidationMode Mode { get; set; } = CertificateValidationMode.Standard;
+        using var key = leaf.GetRSAPublicKey();
+        if (key == null || key.KeySize is < 2048 or > 4096 ||
+            leaf.SignatureAlgorithm.Value is not ("1.2.840.113549.1.1.11" or "1.2.840.113549.1.1.12" or "1.2.840.113549.1.1.13" or "1.2.840.113549.1.1.10"))
+            throw new UaException(0x81140000, "Server certificate does not meet the RSA security policy.");
+        var usage = leaf.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+        const X509KeyUsageFlags required = X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment;
+        if (usage != null && (usage.KeyUsages & required) != required)
+            throw new UaException(0x80180000, "Server certificate lacks signing or key encipherment usage.");
 
-        private const string ServerAuthOid = "1.3.6.1.5.5.7.3.1";
-        private const string ClientAuthOid = "1.3.6.1.5.5.7.3.2";
-
-        internal void Validate(X509Certificate2? certificate, bool isServerCertificate)
-        {
-            if (Mode == CertificateValidationMode.None)
-                return;
-
-            if (certificate == null)
-                throw new CryptographicException("A certificate is required but none was provided.");
-
-            var now = DateTimeOffset.UtcNow;
-            if (now < certificate.NotBefore)
-                throw new CryptographicException(
-                    $"Certificate is not yet valid (not before {certificate.NotBefore:O}).");
-
-            if (now > certificate.NotAfter)
-                throw new CryptographicException(
-                    $"Certificate has expired (not after {certificate.NotAfter:O}).");
-
-            var eku = certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
-            if (eku != null)
-            {
-                var requiredOid = isServerCertificate ? ServerAuthOid : ClientAuthOid;
-                bool hasRequiredUsage = false;
-                foreach (var oid in eku.EnhancedKeyUsages)
-                {
-                    if (oid.Value == requiredOid || oid.Value == null)
-                    {
-                        hasRequiredUsage = true;
-                        break;
-                    }
-                }
-                if (!hasRequiredUsage)
-                    throw new CryptographicException(
-                        $"Certificate is missing the required ExtendedKeyUsage '{requiredOid}'.");
-            }
-
-            if (Mode == CertificateValidationMode.Standard)
-                ValidateChain(certificate);
-        }
-
-        /// <summary>
-        /// Builds an X509 chain and rejects certs with structural/signature errors. Unknown root
-        /// authorities are allowed (OPC UA uses custom CAs) and CRL is not checked — this catches
-        /// forged intermediates and expired chain elements, not untrusted roots. Full trust-store
-        /// integration is a future enhancement.
-        /// </summary>
-        private static void ValidateChain(X509Certificate2 certificate)
-        {
-            using var chain = new X509Chain();
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
-            // Ignore the "no build error" that occurs when a self-signed cert's root is not trusted —
-            // AllowUnknownCertificateAuthority covers UntrustedRoot, but partial-chain errors from
-            // missing intermediates should still surface.
-            if (!chain.Build(certificate))
-            {
-                // Filter out benign status flags that are expected for OPC UA self-signed / custom-CA certs
-                for (int i = 0; i < chain.ChainStatus.Length; i++)
-                {
-                    var flag = chain.ChainStatus[i].Status;
-                    if (flag == X509ChainStatusFlags.UntrustedRoot
-                        || flag == X509ChainStatusFlags.NoError)
-                        continue;
-
-                    throw new CryptographicException(
-                        $"Certificate chain validation failed: {flag} — {chain.ChainStatus[i].StatusInformation}");
-                }
-            }
-        }
-
-        internal bool IsValid(X509Certificate2? certificate, bool isServerCertificate)
-        {
-            try
-            {
-                Validate(certificate, isServerCertificate);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+        using var chain = new X509Chain();
+        var policy = chain.ChainPolicy;
+        policy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+        policy.RevocationMode = checkRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+        policy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+        policy.UrlRetrievalTimeout = TimeSpan.FromSeconds(5);
+        policy.DisableCertificateDownloads = true;
+        policy.ExtraStore.AddRange(issuers);
+        policy.ExtraStore.AddRange(trusted);
+        // A pinned peer still needs a complete, valid chain. Only UntrustedRoot
+        // can be resolved by application trust, never a missing or invalid issuer.
+        if (chain.Build(leaf)) return;
+        var flags = chain.ChainStatus.Aggregate(X509ChainStatusFlags.NoError, (all, item) => all | item.Status);
+        if (flags.HasFlag(X509ChainStatusFlags.Revoked)) throw new UaException(0x801D0000, "Server certificate revoked.");
+        if (flags.HasFlag(X509ChainStatusFlags.PartialChain)) throw new UaException(0x810D0000, "Incomplete server certificate chain.");
+        if (flags.HasFlag(X509ChainStatusFlags.NotTimeValid)) throw new UaException(0x80140000, "Server certificate outside its validity period.");
+        if (flags.HasFlag(X509ChainStatusFlags.NotValidForUsage)) throw new UaException(0x80180000, "Invalid server certificate purpose.");
+        if ((flags & (X509ChainStatusFlags.RevocationStatusUnknown | X509ChainStatusFlags.OfflineRevocation)) != 0)
+            throw new UaException(0x801B0000, "Server certificate revocation status unavailable.");
+        if (flags != X509ChainStatusFlags.UntrustedRoot)
+            throw new UaException(0x80120000, $"Server certificate chain failed validation ({flags}).");
+        if (!hasTrustCallback && !chain.ChainElements.Cast<X509ChainElement>().Any(e =>
+            trusted.Cast<X509Certificate2>().Any(pin => pin.RawDataMemory.Span.SequenceEqual(e.Certificate.RawDataMemory.Span))))
+            throw new UaException(0x801A0000, "Server certificate is not trusted.");
     }
 }

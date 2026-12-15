@@ -153,8 +153,9 @@ namespace TinyUa.Client
         public Task RunAsync() => RunAsync(CancellationToken.None);
 
         /// <summary>
-        /// Start connection with full handshake. If reconnect is enabled (default), will not return failure
-        /// until all retries are exhausted. State transitions to <see cref="ClientState.Connected"/> on success.
+        /// Start connection with full handshake. Transient failures follow the reconnect policy.
+        /// Certificate, policy and identity rejections fail immediately.
+        /// State transitions to <see cref="ClientState.Connected"/> on success.
         /// </summary>
         /// <param name="cancellationToken">Cancellation token for the connection attempt.</param>
         /// <exception cref="InvalidOperationException">No endpoint URL has been set.</exception>
@@ -227,7 +228,8 @@ namespace TinyUa.Client
                     await AbortConnectAsync().ConfigureAwait(false);
 
                     retries++;
-                    if (maxRetries >= 0 && retries > maxRetries)
+                    if (ConnectionOrchestrator.IsTerminalHandshakeFailure(ex) ||
+                        maxRetries >= 0 && retries > maxRetries)
                     {
                         if (_options.ErrorMode == ErrorMode.Throw)
                             throw new UaConnectionException(
@@ -304,7 +306,7 @@ namespace TinyUa.Client
                         _logger.LogWarning("Warmup read returned a bad or empty result (ignored)");
                     }
                 }
-                catch (UaException ex) when (ex.StatusCode != 0x800A0000 && !IsConnectionError(ex) && _client.IsAlive)
+                catch (UaException ex) when (ex.Code != 0x800A0000 && !IsConnectionError(ex) && _client.IsAlive)
                 {
                     _logger.LogWarning(ex, "Warmup read of Server.ServerStatus failed (ignored)");
                 }
@@ -564,7 +566,7 @@ namespace TinyUa.Client
                 .ConfigureAwait(false);
 
             if (success && IsConnected) return;
-            throw new UaConnectionException($"Reconnect failed after max retries ({_options.ReconnectMaxRetries})");
+            throw new UaConnectionException("Reconnect failed. See the connection log for the cause.");
         }
 
         internal static bool IsConnectionError(Exception ex)
@@ -574,7 +576,7 @@ namespace TinyUa.Client
             if (ex is UaException ua)
             {
 
-                return (ua.StatusCode & 0xFFFF0000) is 0x80860000 or 0x80220000
+                return ua.Code is 0x80860000 or 0x80220000 or 0x80870000 or 0x80880000
                     or 0x80250000 or 0x80260000 or 0x80850000 or 0x808A0000 or 0x80AE0000;
             }
             return false;
@@ -747,7 +749,7 @@ namespace TinyUa.Client
         }
 
         /// <summary>
-        /// Writes a value and ignores the node status. Use WriteValueCheckedAsync to require a Good result.
+        /// Writes a value and requires a Good result. Use WriteAsync to inspect individual status codes.
         /// </summary>
         /// <typeparam name="T">The value type.</typeparam>
         /// <param name="nodeId">The target node.</param>
@@ -756,11 +758,11 @@ namespace TinyUa.Client
         public async Task WriteValueAsync<T>(NodeId nodeId, T value, CancellationToken cancellationToken = default)
         {
             if (nodeId == null) throw new ArgumentNullException(nameof(nodeId));
-            await WriteAsync(nodeId, value!, cancellationToken).ConfigureAwait(false);
+            await WriteValueCheckedAsync(nodeId, value, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>
-        /// Writes a value by string NodeId and ignores the node status. Use WriteValueCheckedAsync to require a Good result.
+        /// Writes by string NodeId and requires a Good result.
         /// </summary>
         /// <typeparam name="T">The value type.</typeparam>
         /// <param name="nodeIdString">The NodeId string.</param>
@@ -820,6 +822,16 @@ namespace TinyUa.Client
         {
             if (continuationPoint == null) throw new ArgumentNullException(nameof(continuationPoint));
             return await ExecuteWithRetryAsync("BrowseNext", () => _client!.BrowseNextAsync(continuationPoint, cancellationToken), cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>Releases a continuation point when browsing ends before the last page.</summary>
+        public async Task<bool> ReleaseContinuationPointAsync(byte[] continuationPoint, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(continuationPoint);
+            if (continuationPoint.Length == 0) throw new ArgumentException("Empty continuation point.", nameof(continuationPoint));
+            var results = await ExecuteWithRetryAsync("BrowseNext", () =>
+                _client.BrowseNextAsync(continuationPoint, cancellationToken, release: true), cancellationToken).ConfigureAwait(false);
+            return results != null && results.All(result => result.StatusCode.IsGood);
         }
 
         /// <summary>

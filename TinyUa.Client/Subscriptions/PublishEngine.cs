@@ -204,7 +204,7 @@ namespace TinyUa.Client.Subscriptions
                 for (int i = 0; i < sent.Length; i++)
                     if (_router.TryGet(sent[i].SubscriptionId, out var sub) && sub != null)
                         sub.CompleteAcknowledgement(sent[i].SequenceNumber, results != null && i < results.Length
-                            && (results[i].IsGood || results[i].Value == 0x807A0000));
+                            && (results[i].IsGood || results[i].Code == 0x807A0000));
             }
         }
 
@@ -232,7 +232,7 @@ namespace TinyUa.Client.Subscriptions
                     _logger.LogDebug($"PublishEngine: PublishResponse for unknown/disposed sub {subscriptionId}");
                 }
             }
-            catch (UaException ex) when (ex.StatusCode == 0x80780000) // BadTooManyPublishRequests
+            catch (UaException ex) when (ex.Code == 0x80780000) // BadTooManyPublishRequests
             {
                 FinishAcknowledgements(acknowledgements, null, epoch);
                 bool lastRequest;
@@ -256,7 +256,7 @@ namespace TinyUa.Client.Subscriptions
             {
                 FinishAcknowledgements(acknowledgements, null, epoch);
                 if (epoch == Volatile.Read(ref _epoch) && _running &&
-                    (UaClient.IsConnectionError(ex) || ex is UaException { StatusCode: 0x80790000 }))
+                    (UaClient.IsConnectionError(ex) || ex is UaException { Code: 0x80790000 }))
                     _router.ReportConnectionFailure(ex);
                 // After Detach, in-flight publishes commonly complete with BadNoSubscription /
                 // BadSessionClosed service faults — expected teardown noise, not a warning.

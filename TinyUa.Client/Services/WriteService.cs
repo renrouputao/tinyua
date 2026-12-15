@@ -1,5 +1,7 @@
 using TinyUa.Core;
 using System;
+using System.Globalization;
+using System.Text;
 using TinyUa.Core.Binary;
 using TinyUa.Core.Types;
 
@@ -39,10 +41,48 @@ namespace TinyUa.Client.Services
         /// <param name="encoder">The binary encoder to write to.</param>
         public void Encode(BinaryEncoder encoder)
         {
+            if (!string.IsNullOrEmpty(IndexRange)) ValidateRange(IndexRange, Value.Value);
             NodeIdCodec.Encode(encoder, NodeId);
             encoder.WriteUInt32(AttributeId);
             encoder.WriteString(IndexRange);
             Value.Encode(encoder);
+        }
+
+        private static void ValidateRange(string range, Variant? variant)
+        {
+            static int Extent(string dimension)
+            {
+                var bounds = dimension.Split(':');
+                if (bounds.Length > 2 || !uint.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out var low))
+                    throw new UaException(0x80360000, "Invalid NumericRange.");
+                if (bounds.Length == 1) return 1;
+                if (!uint.TryParse(bounds[1], NumberStyles.None, CultureInfo.InvariantCulture, out var high)
+                    || high <= low || high - low >= int.MaxValue)
+                    throw new UaException(0x80360000, "Invalid NumericRange bounds.");
+                return (int)(high - low) + 1;
+            }
+
+            static int SubstringLength(object? part) => part switch
+            {
+                string text => text.EnumerateRunes().Count(),
+                byte[] bytes => bytes.Length,
+                _ => -1
+            };
+
+            var required = range.Split(',').Select(Extent).ToArray();
+            if (variant is { IsArray: true, Value: Array array })
+            {
+                var dimensions = variant.Dimensions ?? [array.Length];
+                if (required.AsSpan().StartsWith(dimensions))
+                {
+                    if (required.Length == dimensions.Length) return;
+                    if (required.Length == dimensions.Length + 1 &&
+                        variant.VariantType is VariantType.ByteString or VariantType.String &&
+                        array.Cast<object?>().All(v => SubstringLength(v) == required[^1])) return;
+                }
+            }
+            else if (required.Length == 1 && SubstringLength(variant?.Value) == required[0]) return;
+            throw new UaException(0x80EA0000, "Write value dimensions do not match IndexRange.");
         }
     }
 

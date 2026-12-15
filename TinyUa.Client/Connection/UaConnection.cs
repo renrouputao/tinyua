@@ -6,10 +6,11 @@ using System.Threading.Tasks;
 using TinyUa.Core.Logging;
 using TinyUa.Core.Binary;
 using TinyUa.Core.Security;
-using TinyUa.Core.Security.Certificates;
 using TinyUa.Transport;
 using TinyUa.Core.Types;
 using TinyUa.Client.Services;
+using TinyUa.Client.Security;
+using System.Security.Cryptography.X509Certificates;
 
 namespace TinyUa.Client.Connection
 {
@@ -28,12 +29,30 @@ namespace TinyUa.Client.Connection
         private byte[]? _serverCertificate;
         private byte[]? _serverNonce;
         private CreateSessionResponse? _sessionResponse;
+        private X509Certificate2? _clientCertificate;
+        internal ServerIdentity? ServerIdentity { get; set; }
+
+        internal X509Certificate2 GetClientCertificate(UaClientOptions options)
+        {
+            var config = options.Security.Certificate;
+            if (_clientCertificate != null && string.IsNullOrEmpty(config.CertificatePath)) return _clientCertificate;
+            var loaded = ClientCertificateProvider.LoadOrGenerate(config, options.ApplicationName, options.ApplicationUri, _logger);
+            _clientCertificate?.Dispose();
+            return _clientCertificate = loaded.Certificate ?? throw new CryptographicException("Client certificate required.");
+        }
+
+        internal static void CheckSessionNonce(byte[]? nonce, bool required, byte[]? previous = null)
+        {
+            if (!required && nonce is not { Length: > 0 }) return;
+            if (nonce is not { Length: >= 32 and <= 128 } || previous != null && nonce.AsSpan().SequenceEqual(previous))
+                throw new UaException(0x80240000, "Invalid or repeated server session nonce.");
+        }
         internal double RevisedSessionTimeout { get; private set; }
         internal UserIdentityToken BuildIdentity(UserIdentityOptions options, string endpointUrl)
         {
             var response = _sessionResponse ?? throw new InvalidOperationException("No session metadata.");
             response.ServerNonce = _serverNonce;
-            return TinyUa.Client.Security.UserIdentityFactory.Build(options, response, _securityPolicy, UserTokenPolicyId, endpointUrl);
+            return UserIdentityFactory.Build(options, response, _securityPolicy, UserTokenPolicyId, endpointUrl);
         }
 
         internal NodeId? SessionId => _sessionId;
@@ -111,13 +130,15 @@ namespace TinyUa.Client.Connection
         /// Builds a request header with the session token, a monotonically increasing request
         /// handle, and the given timeout hint. All service calls go through this single factory.
         /// </summary>
-        internal RequestHeader CreateRequestHeader(uint timeoutHint)
+        internal RequestHeader CreateRequestHeader(uint timeoutHint, bool sessionless = false)
         {
+            var handle = Interlocked.Increment(ref _requestHandle);
+            if (handle == 0) handle = Interlocked.Increment(ref _requestHandle);
             return new RequestHeader
             {
-                AuthenticationToken = _authenticationToken ?? new NodeId(),
+                AuthenticationToken = sessionless ? new NodeId() : _authenticationToken ?? new NodeId(),
                 Timestamp = DateTime.UtcNow,
-                RequestHandle = Interlocked.Increment(ref _requestHandle),
+                RequestHandle = handle,
                 TimeoutHint = timeoutHint
             };
         }
@@ -131,9 +152,11 @@ namespace TinyUa.Client.Connection
             where TRequest : IServiceRequest
             where TResponse : IDecodable<TResponse>, IServiceResponse
         {
-            request.RequestHeader = CreateRequestHeader((uint)Math.Max(_timeout, 0));
-            var body = await _socket!.SendRequestAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var decoder = new BinaryDecoder(body);
+            request.RequestHeader = CreateRequestHeader((uint)Math.Max(_timeout, 0),
+                request is CreateSessionRequest or GetEndpointsRequest);
+            using var read = typeof(TResponse) == typeof(ReadResponse) ? new UaSocketClient.ReadCompletion() : null;
+            var body = await _socket!.SendRequestAsync(request, cancellationToken: cancellationToken, readCompletion: read).ConfigureAwait(false);
+            var decoder = read?.Decoder(body) ?? new BinaryDecoder(body);
             var response = TResponse.Decode(decoder);
             response.ResponseHeader.ServiceResult.Check();
             return response;
@@ -154,10 +177,12 @@ namespace TinyUa.Client.Connection
 
         internal async Task<OpenSecureChannelResult> OpenSecureChannelAsync(OpenSecureChannelParameters parameters,
             CancellationToken cancellationToken = default)
-            => await _socket!.OpenSecureChannelAsync(parameters, cancellationToken).ConfigureAwait(false);
+            => await _socket!.OpenSecureChannelAsync(parameters, cancellationToken,
+                CreateRequestHeader((uint)Math.Max(0, _timeout), sessionless: true)).ConfigureAwait(false);
 
         internal async Task<OpenSecureChannelResult> RenewSecureChannelAsync(uint requestedLifetime = 3600000, CancellationToken cancellationToken = default)
         {
+            ServerIdentity?.ValidateCertificate();
             var nonce = new byte[_securityPolicy.NonceLength];
             if (nonce.Length > 0)
                 RandomNumberGenerator.Fill(nonce);
@@ -175,20 +200,29 @@ namespace TinyUa.Client.Connection
         internal async Task CloseSecureChannelAsync()
         {
             if (_socket == null) return;
-            try { await _socket.SendRequestNoWait(new CloseSecureChannelRequest(), null, MessageType.SecureClose).ConfigureAwait(false); }
+            try
+            {
+                var request = new CloseSecureChannelRequest { RequestHeader = CreateRequestHeader(0, true) };
+                await _socket.SendRequestNoWait(request, null, MessageType.SecureClose).ConfigureAwait(false);
+            }
             catch (Exception ex) { _logger.LogDebug(ex, "CloseSecureChannel error (ignored)"); }
         }
 
-        internal async Task CloseSessionAsync()
+        internal async Task CloseSessionAsync(bool deleteSubscriptions = true)
         {
             if (_sessionId == null || _authenticationToken == null) return;
             try
             {
-                var request = new CloseSessionRequest { DeleteSubscriptions = true };
+                var request = new CloseSessionRequest { DeleteSubscriptions = deleteSubscriptions };
                 await InvokeAsync<CloseSessionRequest, CloseSessionResponse>(request).ConfigureAwait(false);
             }
             catch (Exception ex) { _logger.LogDebug(ex, "CloseSession error (ignored)"); }
-            finally { _sessionId = null; _authenticationToken = null; }
+            finally
+            {
+                _sessionId = null;
+                _authenticationToken = null;
+                if (_socket != null) _socket.SessionRequestLimit = 0;
+            }
         }
 
         internal async Task<CreateSessionResponse> CreateSessionAsync(string endpointUrl, string sessionName = "OpcUa Session",
@@ -214,27 +248,34 @@ namespace TinyUa.Client.Connection
                     SessionName = sessionName,
                     ClientNonce = clientNonce,
                     ClientCertificate = _securityPolicy.SenderCertificate,
+                    MaxResponseMessageSize = _socket!.ReceiveMessageLimit,
                     RequestedSessionTimeout = requestedSessionTimeout
                 }
             };
             var response = await InvokeAsync<CreateSessionRequest, CreateSessionResponse>(request, cancellationToken).ConfigureAwait(false);
 
-            // Verify the server's signature before trusting the response. Per OPC UA Part 4 §5.6.2,
-            // the server signs clientCertificate || clientNonce with its private key, proving it
-            // holds the key for the certificate it presented. Without this check, an attacker who
-            // can inject a CreateSessionResponse (e.g. via a hijacked channel) could feed the
-            // client a fake server nonce/certificate. The OPN verify already proves key ownership
-            // at channel-open time; this re-proves it at session-creation time over the client's
-            // nonce, binding the session to the authenticated channel.
-            VerifyServerSignature(response.ServerSignature, _securityPolicy.SenderCertificate, clientNonce);
+            try
+            {
+                VerifyServerSignature(response.ServerSignature, _securityPolicy.SenderCertificate, clientNonce);
+                CheckSessionNonce(response.ServerNonce, _securityPolicy.NonceLength != 0);
+                ServerIdentity?.CheckSession(response, _securityPolicy);
+            }
+            catch
+            {
+                // We need the new authentication token solely to close the rejected session.
+                _sessionId = response.SessionId;
+                _authenticationToken = response.AuthenticationToken;
+                await CloseSessionAsync().ConfigureAwait(false);
+                throw;
+            }
 
             _sessionId = response.SessionId;
             _authenticationToken = response.AuthenticationToken;
-
             _serverCertificate = response.ServerCertificate;
             _serverNonce = response.ServerNonce;
             _sessionResponse = response;
             RevisedSessionTimeout = response.RevisedSessionTimeout;
+            _socket.SessionRequestLimit = response.MaxRequestMessageSize;
 
             return response;
         }
@@ -247,19 +288,17 @@ namespace TinyUa.Client.Connection
 
             var request = new ActivateSessionRequest { Parameters = parameters };
             var response = await InvokeAsync<ActivateSessionRequest, ActivateSessionResponse>(request, cancellationToken).ConfigureAwait(false);
+            CheckSessionNonce(response.ServerNonce, _securityPolicy.NonceLength != 0 ||
+                userIdentity?.EncryptionAlgorithm != null || userIdentity?.TokenType == UserTokenType.Certificate, _serverNonce);
             _serverNonce = response.ServerNonce;
+            _socket!.SessionRequestLimit = _sessionResponse?.MaxRequestMessageSize ?? 0;
         }
 
         internal async Task ActivateSessionAsync(NodeId sessionId, NodeId authenticationToken, UserIdentityToken? userIdentity = null, CancellationToken cancellationToken = default)
         {
             _authenticationToken = authenticationToken;
             _sessionId = sessionId;
-            var parameters = new ActivateSessionParameters { UserIdentity = userIdentity, UserTokenSignature = new SignatureData { Algorithm = userIdentity?.SignatureAlgorithm, Signature = userIdentity?.SignatureData } };
-            ComputeClientSignature(parameters);
-
-            var request = new ActivateSessionRequest { Parameters = parameters };
-            var response = await InvokeAsync<ActivateSessionRequest, ActivateSessionResponse>(request, cancellationToken).ConfigureAwait(false);
-            _serverNonce = response.ServerNonce;
+            await ActivateSessionAsync(userIdentity, cancellationToken).ConfigureAwait(false);
         }
 
         private void ComputeClientSignature(ActivateSessionParameters parameters)
@@ -291,7 +330,7 @@ namespace TinyUa.Client.Connection
 
         /// <summary>
         /// Verifies the ServerSignature returned in CreateSessionResponse. Per OPC UA Part 4
-        /// §5.6.2, the signed data is clientCertificate || clientNonce. A secure policy that
+        /// §6.1.8, the signed data is clientCertificate || clientNonce. A secure policy that
         /// receives no signature, or a signature that does not validate, is treated as a
         /// channel-compromise (possible MITM) and rejected. None policy skips verification.
         /// </summary>
@@ -317,6 +356,15 @@ namespace TinyUa.Client.Connection
             if (!asymCrypto.VerifyData(signedData, signature))
                 throw new CryptographicException(
                     "Server signature verification failed — the server may not hold the private key for its certificate (possible MITM)");
+        }
+
+        internal async Task<TransferResult[]> TransferSubscriptionsAsync(uint[] ids, CancellationToken ct)
+        {
+            var response = await InvokeAsync<TransferSubscriptionsRequest, TransferSubscriptionsResponse>(
+                new TransferSubscriptionsRequest(ids), ct).ConfigureAwait(false);
+            if (response.Results.Length != ids.Length)
+                throw new UaException(0x80070000, "TransferSubscriptions result count mismatch.");
+            return response.Results;
         }
 
         internal async Task<NotificationMessage> RepublishAsync(uint subscriptionId, uint sequenceNumber, CancellationToken cancellationToken = default)
@@ -347,15 +395,15 @@ namespace TinyUa.Client.Connection
             return response.Results;
         }
 
-        internal async Task<BrowseResult[]?> BrowseNextAsync(byte[] continuationPoint, CancellationToken cancellationToken = default)
+        internal async Task<BrowseResult[]?> BrowseNextAsync(byte[] continuationPoint, CancellationToken cancellationToken = default, bool release = false)
         {
             var request = new BrowseNextRequest
             {
-                ReleaseContinuationPoints = false,
+                ReleaseContinuationPoints = release,
                 ContinuationPoints = new[] { continuationPoint }
             };
             var response = await InvokeAsync<BrowseNextRequest, BrowseNextResponse>(request, cancellationToken).ConfigureAwait(false);
-            return response.Results;
+            return release ? response.Results ?? Array.Empty<BrowseResult>() : response.Results;
         }
 
         internal async Task<DataValue[]?> ReadAsync(NodeId nodeId, AttributeId attributeId = AttributeId.Value, CancellationToken cancellationToken = default)
@@ -370,6 +418,7 @@ namespace TinyUa.Client.Connection
                 }
             };
             var response = await InvokeAsync<ReadRequest, ReadResponse>(request, cancellationToken).ConfigureAwait(false);
+            if (response.Results?.Length != 1) throw new UaException(0x80070000, "Single Read result count mismatch.");
             return response.Results;
         }
 
@@ -473,6 +522,7 @@ namespace TinyUa.Client.Connection
 
         private async Task DisposeOwnedResourcesAsync()
         {
+            _clientCertificate?.Dispose();
             if (_socket != null)
             {
                 _socket.ConnectionLost -= OnSocketConnectionLost;

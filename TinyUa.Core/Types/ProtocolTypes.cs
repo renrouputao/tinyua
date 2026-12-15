@@ -239,6 +239,8 @@ namespace TinyUa.Core.Types
         /// <param name="encoder">The <see cref="BinaryEncoder"/> to write to.</param>
         public void Encode(BinaryEncoder encoder)
         {
+            if (EndpointUrl != null && Encoding.UTF8.GetByteCount(EndpointUrl) >= 4096)
+                throw new UaException(0x80830000, "Hello EndpointUrl must be shorter than 4096 UTF-8 bytes.");
             encoder.WriteUInt32(ProtocolVersion);
             encoder.WriteUInt32(ReceiveBufferSize);
             encoder.WriteUInt32(SendBufferSize);

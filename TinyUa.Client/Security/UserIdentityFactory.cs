@@ -29,8 +29,8 @@ namespace TinyUa.Client.Security
             var tokenPolicy = endpoints?
                 .SelectMany(e => e.UserIdentityTokens ?? Array.Empty<UserTokenPolicy>())
                 .FirstOrDefault(t => t.TokenType == identityOptions.Type &&
-                    (userTokenPolicyId == null || t.PolicyId == userTokenPolicyId));
-            if (endpoints is { Length: > 0 } && tokenPolicy == null)
+                    (userTokenPolicyId == null || (t.PolicyId ?? "") == userTokenPolicyId));
+            if (createResponse.ServerEndpoints is { Length: > 0 } && tokenPolicy == null)
                 throw new InvalidOperationException($"Server endpoint does not advertise a matching {identityOptions.Type} user token policy.");
             userTokenPolicyId = tokenPolicy?.PolicyId ?? userTokenPolicyId;
             var tokenSecurityPolicy = string.IsNullOrEmpty(tokenPolicy?.SecurityPolicyUri)
@@ -39,7 +39,7 @@ namespace TinyUa.Client.Security
             if (identityOptions.Type == UserTokenType.UserName)
             {
                 if (SecurityPolicyFactory.IsSecurePolicy(tokenSecurityPolicy) &&
-                    (createResponse.ServerNonce is not { Length: > 0 } ||
+                    (createResponse.ServerNonce is not { Length: >= 32 and <= 128 } ||
                      createResponse.ServerCertificate is not { Length: > 0 }))
                     throw new InvalidOperationException("Server nonce and certificate are required to encrypt the user identity token.");
                 return UserIdentityToken.CreateUserName(
@@ -58,7 +58,7 @@ namespace TinyUa.Client.Security
                 using var certificate = LoadUserCertificate(identityOptions);
                 using var key = certificate.GetRSAPrivateKey()
                     ?? throw new InvalidOperationException("The user certificate requires an RSA private key.");
-                if (createResponse.ServerCertificate is not { Length: > 0 } || createResponse.ServerNonce is not { Length: > 0 })
+                if (createResponse.ServerCertificate is not { Length: > 0 } || createResponse.ServerNonce is not { Length: >= 32 and <= 128 })
                     throw new InvalidOperationException("Server certificate and nonce are required for X509 identity.");
                 var signaturePolicy = SecurityPolicyFactory.IsSecurePolicy(tokenSecurityPolicy)
                     ? tokenSecurityPolicy : policy.Uri;

@@ -44,7 +44,8 @@ public class AuditLifecycleRegressionTests
         var failure = await Assert.ThrowsAsync<UaOperationException>(() => client.WriteValueCheckedAsync("i=2259", 0));
         Assert.Equal(expected.StatusCode.Value, Assert.IsType<UaException>(failure.InnerException).StatusCode);
         Assert.Contains(expected.StatusCode.GetStatusText(), failure.Message);
-        await client.WriteValueAsync("i=2259", 0);
+        var legacy = await Assert.ThrowsAsync<UaOperationException>(() => client.WriteValueAsync("i=2259", 0));
+        Assert.Equal(expected.StatusCode.Value, Assert.IsType<UaException>(legacy.InnerException).StatusCode);
     }
 
     [Fact]
@@ -456,7 +457,7 @@ public class AuditLifecycleRegressionTests
         {
             Policy = "Basic256Sha256",
             Mode = MessageSecurityMode.SignAndEncrypt,
-            AutoAcceptServerCertificate = true,
+            ServerCertificateValidator = certificate => certificate.Equals(_server.ServerCertificate),
             UserIdentity = username ? new UserIdentityOptions
             {
                 Type = UserTokenType.UserName,

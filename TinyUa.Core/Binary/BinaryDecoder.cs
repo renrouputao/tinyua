@@ -16,6 +16,51 @@ namespace TinyUa.Core.Binary
         private int _offset;
         private int _count;
         private int _position;
+        private SegmentReader? _segments;
+
+        // The caller keeps every segment alive through Decode. ReadBytes always
+        // creates an independent result, including when it covers an entire page.
+        internal BinaryDecoder(ArraySegment<byte>[] segments) : this(Array.Empty<byte>())
+        {
+            foreach (var part in segments) _count = checked(_count + part.Count);
+            _segments = new SegmentReader(segments);
+        }
+
+        private sealed class SegmentReader(ArraySegment<byte>[] parts)
+        {
+            private int _index;
+            private int _start;
+
+            private ReadOnlySpan<byte> Current(int position)
+            {
+                while (position - _start >= parts[_index].Count)
+                    _start += parts[_index++].Count;
+                return parts[_index].AsSpan(position - _start);
+            }
+
+            internal ReadOnlySpan<byte> Slice(int position, int count)
+            {
+                if (count == 0) return default;
+                var current = Current(position);
+                if (count <= current.Length) return current[..count];
+                // A scalar or string straddles a chunk boundary.
+                var copy = GC.AllocateUninitializedArray<byte>(count);
+                CopyTo(position, copy);
+                return copy;
+            }
+
+            internal void CopyTo(int position, Span<byte> destination)
+            {
+                while (!destination.IsEmpty)
+                {
+                    var current = Current(position);
+                    int take = Math.Min(current.Length, destination.Length);
+                    current[..take].CopyTo(destination);
+                    destination = destination[take..];
+                    position += take;
+                }
+            }
+        }
 
         /// <summary>
         /// Initializes a new <see cref="BinaryDecoder"/> that reads from the given byte array.
@@ -74,7 +119,8 @@ namespace TinyUa.Core.Binary
         {
             if (count < 0 || count > Remaining)
                 throw new InvalidOperationException($"Not enough data: need {count}, have {Remaining}");
-            var span = _data.AsSpan(_offset + _position, count);
+            ReadOnlySpan<byte> span = _segments == null ? _data.AsSpan(_offset + _position, count)
+                : _segments.Slice(_position, count);
             _position += count;
             return span;
         }
@@ -105,7 +151,7 @@ namespace TinyUa.Core.Binary
         {
             if (_position >= _count)
                 throw new InvalidOperationException("Not enough data: need 1 byte");
-            return _data[_offset + _position++];
+            return _segments == null ? _data[_offset + _position++] : ReadSpan(1)[0];
         }
 
         /// <summary>
@@ -246,8 +292,9 @@ namespace TinyUa.Core.Binary
             if (count == 0) return Array.Empty<byte>();
             if (count < 0 || count > Remaining)
                 throw new InvalidOperationException($"Not enough data: need {count}, have {Remaining}");
-            var result = new byte[count];
-            Buffer.BlockCopy(_data, _offset + _position, result, 0, count);
+            var result = GC.AllocateUninitializedArray<byte>(count);
+            if (_segments == null) Buffer.BlockCopy(_data, _offset + _position, result, 0, count);
+            else _segments.CopyTo(_position, result);
             _position += count;
             return result;
         }
@@ -365,9 +412,7 @@ namespace TinyUa.Core.Binary
         /// </summary>
         public ReadOnlySpan<byte> ReadRemainingSpan()
         {
-            var span = _data.AsSpan(_offset + _position, Remaining);
-            _position = _count;
-            return span;
+            return ReadSpan(Remaining);
         }
 
         /// <summary>
@@ -378,6 +423,7 @@ namespace TinyUa.Core.Binary
         public void Reset(byte[] data)
         {
             _data = data ?? throw new ArgumentNullException(nameof(data));
+            _segments = null;
             _offset = 0;
             _count = data.Length;
             _position = 0;

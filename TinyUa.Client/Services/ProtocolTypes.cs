@@ -18,7 +18,7 @@ namespace TinyUa.Client.Services
         public DateTime Timestamp { get; set; } = DateTime.UtcNow;
 
         /// <summary>Gets or sets the client-assigned request handle used to correlate responses.</summary>
-        public uint RequestHandle { get; set; }
+        public uint RequestHandle { get; set; } = 1;
 
         /// <summary>Gets or sets the diagnostics flags indicating what diagnostic information to return.</summary>
         public uint ReturnDiagnostics { get; set; }
@@ -38,6 +38,7 @@ namespace TinyUa.Client.Services
         /// <param name="encoder">The <see cref="BinaryEncoder"/> to write to.</param>
         public void Encode(BinaryEncoder encoder)
         {
+            if (RequestHandle == 0) throw new UaException(0x80060000, "RequestHandle must be nonzero.");
             NodeIdCodec.Encode(encoder, AuthenticationToken);
             encoder.WriteDateTime(Timestamp);
             encoder.WriteUInt32(RequestHandle);
@@ -149,7 +150,7 @@ namespace TinyUa.Client.Services
     public class OpenSecureChannelRequest : IServiceRequest
     {
         /// <summary>Gets or sets the service request header.</summary>
-        public RequestHeader RequestHeader { get; set; } = new RequestHeader();
+        public RequestHeader RequestHeader { get; set; } = new();
 
         /// <summary>Gets or sets the OpenSecureChannel parameters.</summary>
         public OpenSecureChannelParameters Parameters { get; set; } = new OpenSecureChannelParameters();

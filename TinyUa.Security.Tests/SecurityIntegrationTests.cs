@@ -70,7 +70,7 @@ public sealed class SecurityIntegrationTests
                 Policy = policy,
                 Mode = policy == "None" ? MessageSecurityMode.None : MessageSecurityMode.SignAndEncrypt,
                 AutoDiscoverServerCertificate = true,
-                AutoAcceptServerCertificate = true,
+                ServerCertificateValidator = certificate => certificate.Equals(_fixture.ServerCertificate),
                 Certificate = new CertificateOptions { AutoGenerate = true, KeySize = 2048, ValidityYears = 1 },
                 UserIdentity = BuildIdentity(identity),
             },

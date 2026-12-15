@@ -87,12 +87,13 @@ namespace TinyUa.Client.Connection
                     if (reconnectCts.Token.IsCancellationRequested)
                         break;
 
+                    bool handshaking = true;
                     try
                     {
+                        var sessionUrl = await ConnectTransportAsync(endpointUrl, cancellationToken).ConfigureAwait(false);
 
-                        await ConnectTransportAsync(endpointUrl, cancellationToken).ConfigureAwait(false);
-
-                        bool sessionRecovered = await RecoverSessionAsync(endpointUrl, cancellationToken).ConfigureAwait(false);
+                        bool sessionRecovered = await RecoverSessionAsync(sessionUrl, cancellationToken).ConfigureAwait(false);
+                        handshaking = false;
 
                         bool lossless = await RecoverSubscriptionsAsync(sessionRecovered, cancellationToken).ConfigureAwait(false);
 
@@ -106,6 +107,8 @@ namespace TinyUa.Client.Connection
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, $"Reconnect attempt {retries + 1} failed");
+                        if (handshaking && ConnectionOrchestrator.IsTerminalHandshakeFailure(ex))
+                            return false;
 
                         retries++;
                         if (_options.ReconnectMaxRetries >= 0 && retries >= _options.ReconnectMaxRetries)
@@ -144,8 +147,22 @@ namespace TinyUa.Client.Connection
             }
         }
 
-        private async Task ConnectTransportAsync(string endpointUrl, CancellationToken cancellationToken)
+        private async Task<string> ConnectTransportAsync(string endpointUrl, CancellationToken cancellationToken)
         {
+            if (_connection.SecurityPolicy.SecurityMode != MessageSecurityMode.None)
+            {
+                var previous = _connection.SecurityPolicy;
+                var orchestrator = new ConnectionOrchestrator(_connection, _options, _logger);
+                var sessionUrl = await orchestrator.OpenTransportAsync(endpointUrl, cancellationToken).ConfigureAwait(false);
+                if (!previous.SenderCertificate.AsSpan().SequenceEqual(_connection.SecurityPolicy.SenderCertificate)
+                    || !previous.ReceiverCertificate.AsSpan().SequenceEqual(_connection.SecurityPolicy.ReceiverCertificate))
+                {
+                    _lastSessionId = null;
+                    _lastAuthToken = null;
+                }
+                return sessionUrl;
+            }
+            _connection.ServerIdentity?.ValidateCertificate();
             var uri = new Uri(endpointUrl);
             // Uri.Port is -1 when an opc.tcp URL omits its port. Initial connection
             // normalizes this to the OPC UA default (4840); reconnect must do the same.
@@ -164,6 +181,7 @@ namespace TinyUa.Client.Connection
                 ClientNonce = nonce.Length > 0 ? nonce : null,
                 RequestedLifetime = _options.ChannelLifetime
             }, cancellationToken).ConfigureAwait(false);
+            return endpointUrl;
         }
 
         private async Task<bool> RecoverSessionAsync(string endpointUrl, CancellationToken cancellationToken)
@@ -178,7 +196,8 @@ namespace TinyUa.Client.Connection
                     sessionRecovered = true;
                     _logger.LogInformation("Reconnect: Session reactivated successfully");
                 }
-                catch (UaException ex) when (!cancellationToken.IsCancellationRequested && _connection.IsAlive)
+                catch (UaException ex) when (!cancellationToken.IsCancellationRequested && _connection.IsAlive &&
+                    !ConnectionOrchestrator.IsTerminalHandshakeFailure(ex) && ex.Code is not (0x80870000 or 0x80220000))
                 {
                     _logger.LogDebug(ex, "Reconnect: ActivateSession failed, will create new session");
                 }
@@ -210,17 +229,22 @@ namespace TinyUa.Client.Connection
 
             // A worker owns one subscription until its last replay callback completes.
             // Delay rebuilding expired subscriptions until every replay worker has exited.
-            bool lossless = sessionRecovered;
-            if (sessionRecovered)
+            var rebuild = new List<Subscription>();
+            var replay = subscriptions.Where(s => sessionRecovered && s.BelongsTo(_connection.SessionId)).ToList();
+            if (replay.Count != subscriptions.Length)
+                await TransferAsync(subscriptions.Except(replay).Where(s => s.CanReuse).ToArray(), replay, rebuild, cancellationToken)
+                    .ConfigureAwait(false);
+            bool lossless = rebuild.Count == 0;
+            if (replay.Count > 0)
             {
                 var expired = new System.Collections.Concurrent.ConcurrentQueue<Subscription>();
                 int gaps = 0;
                 var options = new ParallelOptions
                 {
-                    MaxDegreeOfParallelism = Math.Min(subscriptions.Length, _options.MaxRepublishConcurrency),
+                    MaxDegreeOfParallelism = Math.Min(replay.Count, _options.MaxRepublishConcurrency),
                     CancellationToken = cancellationToken
                 };
-                await Parallel.ForEachAsync(subscriptions, options, async (sub, ct) =>
+                await Parallel.ForEachAsync(replay, options, async (sub, ct) =>
                 {
                     if (!sub.CanReuse) return;
                     try
@@ -228,16 +252,16 @@ namespace TinyUa.Client.Connection
                         if (!await RepublishAsync(sub, ct).ConfigureAwait(false))
                             Interlocked.Increment(ref gaps);
                     }
-                    catch (UaException ex) when (ex.StatusCode == 0x80280000)
+                    catch (UaException ex) when (ex.Code == 0x80280000)
                     {
                         expired.Enqueue(sub);
                     }
                 }).ConfigureAwait(false);
-                lossless = gaps == 0 && expired.IsEmpty;
-                subscriptions = expired.ToArray();
+                lossless &= gaps == 0 && expired.IsEmpty;
+                rebuild.AddRange(expired);
             }
 
-            foreach (var sub in subscriptions)
+            foreach (var sub in rebuild)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!sub.CanReuse) continue;
@@ -257,12 +281,56 @@ namespace TinyUa.Client.Connection
             return lossless;
         }
 
+        private async Task TransferAsync(Subscription[] candidates, List<Subscription> replay,
+            List<Subscription> rebuild, CancellationToken ct)
+        {
+            // Part 4 §5.14.7 requires a signed channel for anonymous transfers.
+            if (_options.Security.UserIdentity.Type == UserTokenType.Anonymous &&
+                _connection.SecurityPolicy.SecurityMode == MessageSecurityMode.None)
+            {
+                rebuild.AddRange(candidates);
+                return;
+            }
+            int size = 100;
+            for (int offset = 0; offset < candidates.Length;)
+            {
+                int count = Math.Min(size, candidates.Length - offset);
+                var ids = new uint[count];
+                for (int i = 0; i < count; i++) ids[i] = candidates[offset + i].SubscriptionId;
+                TransferResult[] results;
+                try { results = await _connection.TransferSubscriptionsAsync(ids, ct).ConfigureAwait(false); }
+                catch (UaException ex) when (count > 1 && ex.Code is 0x80100000 or 0x80B80000 or 0x80B90000)
+                {
+                    size = count / 2;
+                    continue;
+                }
+                catch (UaException ex) when (ex.Code != 0x800A0000 && !UaClient.IsConnectionError(ex) && _connection.IsAlive)
+                {
+                    _logger.LogWarning(ex, "TransferSubscriptions rejected, rebuilding remaining subscriptions.");
+                    rebuild.AddRange(candidates.Skip(offset));
+                    return;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    var sub = candidates[offset + i];
+                    if (!results[i].Status.IsGood) rebuild.Add(sub);
+                    else
+                    {
+                        sub.AdoptTransfer(_connection.SessionId, results[i].Available);
+                        replay.Add(sub);
+                    }
+                }
+                offset += count;
+            }
+        }
+
         private async Task<bool> RepublishAsync(Subscription sub, CancellationToken cancellationToken)
         {
             uint sequence = sub.NextRepublishSequence;
-            const int maxRepublish = 1000;
-            for (int count = 0; count < maxRepublish; count++)
+            for (long count = 0; ; count++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (count > 0 && count % 1000 == 0) await Task.Yield();
                 if (!sub.CanReuse) return true;
                 try
                 {
@@ -272,8 +340,14 @@ namespace TinyUa.Client.Connection
                     await sub.EnqueueRepublishAsync(message, cancellationToken).ConfigureAwait(false);
                     sequence = sequence == uint.MaxValue ? 1 : sequence + 1;
                 }
-                catch (UaException ex) when (ex.StatusCode == 0x807B0000)
+                catch (UaException ex) when (ex.Code == 0x807B0000)
                 {
+                    uint successor = sub.NextTransferredSequence(sequence);
+                    if (successor != 0)
+                    {
+                        sequence = successor;
+                        continue;
+                    }
                     if (count > 0) _logger.LogDebug($"Reconnect: Republished {count} notifications for sub {sub.SubscriptionId}");
                     // BadMessageNotAvailable is the normal end of the retransmission queue.
                     // Only a previously detected hole needs a current-value read here.
@@ -281,7 +355,7 @@ namespace TinyUa.Client.Connection
                         await sub.EnqueueRefreshAsync(null, cancellationToken).ConfigureAwait(false);
                     return !sub.HasNotificationGap;
                 }
-                catch (UaException ex) when (ex.StatusCode is not (0x80280000 or 0x800A0000) && !UaClient.IsConnectionError(ex)
+                catch (UaException ex) when (ex.Code is not (0x80280000 or 0x800A0000) && !UaClient.IsConnectionError(ex)
                     && _connection.IsAlive && !cancellationToken.IsCancellationRequested)
                 {
                     _logger.LogWarning(ex, $"Reconnect: Republish failed for sub {sub.SubscriptionId} seq {sequence}");
@@ -289,9 +363,6 @@ namespace TinyUa.Client.Connection
                     return false;
                 }
             }
-            await sub.EnqueueRefreshAsync(new UaException(0x807B0000,
-                $"Republish limit reached for subscription {sub.SubscriptionId} at notification {sequence}."), cancellationToken).ConfigureAwait(false);
-            return false;
         }
 
         internal static int ResolvePort(Uri endpointUri)

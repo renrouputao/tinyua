@@ -27,11 +27,14 @@ class Program
     private static async Task RunAsync(string[] args)
     {
 
-        // Subcommand dispatch: security | latency | kepware | none | memory | substress | basic [url]
+        // Subcommand dispatch: security | latency | kepware | kepsecure | none | memory | substress | basic [url]
         var cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "basic";
 
         switch (cmd)
         {
+            case "kepsecure":
+                await KepwareSecurityBenchmark.RunAsync(args.Length > 1 ? args[1] : DefaultUrl);
+                return;
             case "diagnose":
                 await ConnectionDiagnostics.RunAsync(args.Skip(1).ToArray());
                 return;
@@ -70,6 +73,7 @@ class Program
 
     static bool IsKnownSubcommand(string s)
         => s.Equals("diagnose", StringComparison.OrdinalIgnoreCase)
+           || s.Equals("kepsecure", StringComparison.OrdinalIgnoreCase)
            || s.Equals("faults", StringComparison.OrdinalIgnoreCase)
            || s.Equals("security", StringComparison.OrdinalIgnoreCase)
            || s.Equals("latency", StringComparison.OrdinalIgnoreCase)

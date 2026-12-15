@@ -10,7 +10,7 @@ namespace TinyUa.Client.Services
     public class CloseSecureChannelRequest : IServiceRequest
     {
         /// <summary>Gets or sets the service request header.</summary>
-        public RequestHeader RequestHeader { get; set; } = new RequestHeader();
+        public RequestHeader RequestHeader { get; set; } = new();
 
         /// <summary>
         /// Encodes this request into the given <paramref name="encoder"/>.

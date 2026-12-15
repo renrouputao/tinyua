@@ -67,7 +67,7 @@ public partial class Subscription
                 {
                     results = await create.WaitAsync(ct).ConfigureAwait(false);
                 }
-                catch (UaException ex) when (ex.StatusCode == 0x80100000 && batchSize > 1)
+                catch (UaException ex) when (ex.Code == 0x80100000 && batchSize > 1)
                 {
                     batchSize = Math.Max(1, batchSize / 2);
                     continue;
@@ -164,7 +164,7 @@ public partial class Subscription
                 for (int i = 0; i < known.Length; i++)
                 {
                     results[known[i].index] = deleted[i];
-                    if (deleted[i].IsGood || deleted[i].Value == 0x80420000)
+                    if (deleted[i].IsGood || deleted[i].Code == 0x80420000)
                         MonitoredItems.Remove(known[i].item!.ClientHandle);
                 }
             return results;
@@ -198,6 +198,7 @@ public partial class Subscription
                 _lastDeliveredSequence = 0;
                 _failedSequence = 0;
                 _historyLost = false;
+                _transferHistory = [];
                 _refreshPending = null;
                 _queuedNotifications.Clear();
                 _acknowledgements.Clear();
@@ -224,7 +225,7 @@ public partial class Subscription
                         results = await _router.CreateMonitoredItemsAsync(SubscriptionId, batch.Select(i => i.NodeId).ToArray(),
                             AttributeId.Value, group.Key.SamplingInterval, batch.Select(i => i.ClientHandle).ToArray(), group.Key.QueueSize, ct).ConfigureAwait(false);
                     }
-                    catch (UaException ex) when (ex.StatusCode == 0x80100000 && batchSize > 1)
+                    catch (UaException ex) when (ex.Code == 0x80100000 && batchSize > 1)
                     { batchSize = Math.Max(1, batchSize / 2); continue; }
                     if (results?.Length != batch.Length) throw new UaException(0x80070000, "Rebuild result count mismatch.");
                     for (int i = 0; i < batch.Length; i++)

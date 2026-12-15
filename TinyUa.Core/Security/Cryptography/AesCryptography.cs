@@ -214,6 +214,20 @@ namespace TinyUa.Core.Security.Cryptography
                 && written == data.Length;
         }
 
+        internal void DecryptInto(ReadOnlySpan<byte> data, Span<byte> destination)
+        {
+            if (!_isEncrypted)
+            {
+                data.CopyTo(destination);
+                return;
+            }
+            var cipher = _remoteCipher
+                ?? throw new CryptographicException("Remote symmetric key not initialized.");
+            if (!cipher.Aes.TryDecryptCbc(data, cipher.Iv, destination, out int written, PaddingMode.None)
+                || written != data.Length)
+                throw new CryptographicException("Unexpected AES plaintext length.");
+        }
+
         public byte[] Decrypt(ReadOnlySpan<byte> data)
         {
             if (!_isEncrypted)

@@ -55,7 +55,7 @@ public sealed class OpnDiagnosticTests
                     Policy = "Basic256Sha256",
                     Mode = MessageSecurityMode.SignAndEncrypt,
                     AutoDiscoverServerCertificate = true,
-                    AutoAcceptServerCertificate = true,
+                    ServerCertificateValidator = certificate => certificate.Equals(_fixture.ServerCertificate),
                     Certificate = new CertificateOptions { AutoGenerate = true, KeySize = 2048, ValidityYears = 1 },
                     UserIdentity = new UserIdentityOptions { Type = UserTokenType.Anonymous },
                 },

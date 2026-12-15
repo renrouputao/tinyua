@@ -55,9 +55,11 @@ namespace TinyUa.Core.Types
         public bool IsGood => (Value & 0xC0000000) == 0;
 
         /// <summary>
-        /// Gets a value indicating whether the status is Uncertain (second-highest bit set).
+        /// Gets a value indicating whether the severity bits are 01 (Uncertain).
         /// </summary>
-        public bool IsUncertain => (Value & 0x40000000) != 0;
+        public bool IsUncertain => (Value & 0xC0000000) == 0x40000000;
+
+        internal uint Code => Value & 0xFFFF0000u;
 
         /// <summary>
         /// Gets a value indicating whether the status is Bad (highest bit set).
@@ -132,7 +134,24 @@ namespace TinyUa.Core.Types
             [0x80070000] = "BadDecodingError",
             [0x80080000] = "BadEncodingLimitsExceeded",
             [0x800A0000] = "BadTimeout",
+            [0x80120000] = "BadCertificateInvalid",
+            [0x80130000] = "BadSecurityChecksFailed",
+            [0x80140000] = "BadCertificateTimeInvalid",
+            [0x80160000] = "BadCertificateHostNameInvalid",
+            [0x80170000] = "BadCertificateUriInvalid",
+            [0x80180000] = "BadCertificateUseNotAllowed",
+            [0x801A0000] = "BadCertificateUntrusted",
+            [0x801B0000] = "BadCertificateRevocationUnknown",
+            [0x801D0000] = "BadCertificateRevoked",
+            [0x80220000] = "BadSecureChannelIdInvalid",
+            [0x80240000] = "BadNonceInvalid",
             [0x801F0000] = "BadUserAccessDenied",
+            [0x80200000] = "BadIdentityTokenInvalid",
+            [0x80210000] = "BadIdentityTokenRejected",
+            [0x80540000] = "BadSecurityModeRejected",
+            [0x80550000] = "BadSecurityPolicyRejected",
+            [0x80570000] = "BadUserSignatureInvalid",
+            [0x80580000] = "BadApplicationSignatureInvalid",
             [0x80280000] = "BadSubscriptionIdInvalid",
             [0x80320000] = "BadWaitingForInitialData",
             [0x80330000] = "BadNodeIdInvalid",
@@ -155,6 +174,15 @@ namespace TinyUa.Core.Types
             [0x80790000] = "BadNoSubscription",
             [0x807A0000] = "BadSequenceNumberUnknown",
             [0x807B0000] = "BadMessageNotAvailable",
+            [0x80830000] = "BadTcpEndpointUrlInvalid",
+            [0x80870000] = "BadSecureChannelTokenUnknown",
+            [0x80880000] = "BadSequenceNumberInvalid",
+            [0x80B80000] = "BadRequestTooLarge",
+            [0x80B90000] = "BadResponseTooLarge",
+            [0x80BE0000] = "BadProtocolVersionUnsupported",
+            [0x80EA0000] = "BadIndexRangeDataMismatch",
+            [0x810D0000] = "BadCertificateChainIncomplete",
+            [0x81140000] = "BadCertificatePolicyCheckFailed",
             [0x80890000] = "BadConfigurationError",
             [0x80AB0000] = "BadInvalidArgument",
             [0x80B60000] = "BadSyntaxError",
@@ -432,8 +460,8 @@ namespace TinyUa.Core.Types
             var status = StatusCode?.Value ?? 0;
             var source = SourceTimestamp;
             var server = ServerTimestamp;
-            var sourcePs = SourcePicoseconds;
-            var serverPs = ServerPicoseconds;
+            var sourcePs = source.HasValue ? SourcePicoseconds : null;
+            var serverPs = server.HasValue ? ServerPicoseconds : null;
 
             byte mask = 0;
             if (value is { VariantType: not VariantType.Null }) mask |= 0x01;
@@ -447,9 +475,9 @@ namespace TinyUa.Core.Types
             if ((mask & 0x01) != 0) VariantCodec.Encode(encoder, value);
             if (status != 0) encoder.WriteUInt32(status);
             if (source.HasValue) encoder.WriteDateTime(source.Value);
-            if (sourcePs.HasValue) encoder.WriteUInt16(sourcePs.Value);
+            if (sourcePs.HasValue) encoder.WriteUInt16(Math.Min(sourcePs.Value, (ushort)9999));
             if (server.HasValue) encoder.WriteDateTime(server.Value);
-            if (serverPs.HasValue) encoder.WriteUInt16(serverPs.Value);
+            if (serverPs.HasValue) encoder.WriteUInt16(Math.Min(serverPs.Value, (ushort)9999));
         }
 
         /// <summary>
@@ -469,11 +497,17 @@ namespace TinyUa.Core.Types
             if ((encoding & 0x04) != 0)
                 dv.SourceTimestamp = decoder.ReadDateTime();
             if ((encoding & 0x10) != 0)
-                dv.SourcePicoseconds = decoder.ReadUInt16();
+            {
+                var ps = decoder.ReadUInt16();
+                if (dv.SourceTimestamp.HasValue) dv.SourcePicoseconds = Math.Min(ps, (ushort)9999);
+            }
             if ((encoding & 0x08) != 0)
                 dv.ServerTimestamp = decoder.ReadDateTime();
             if ((encoding & 0x20) != 0)
-                dv.ServerPicoseconds = decoder.ReadUInt16();
+            {
+                var ps = decoder.ReadUInt16();
+                if (dv.ServerTimestamp.HasValue) dv.ServerPicoseconds = Math.Min(ps, (ushort)9999);
+            }
 
             return dv;
         }
@@ -557,6 +591,8 @@ namespace TinyUa.Core.Types
         /// Gets the OPC UA status code that caused this exception.
         /// </summary>
         public uint StatusCode { get; }
+
+        internal uint Code => StatusCode & 0xFFFF0000u;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="UaException"/> class with a status code.

@@ -18,6 +18,8 @@ class Program
     const int SelfTestPort = 48440;
     const string SelfTestUrl = "opc.tcp://localhost:48440";
 
+    private static Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? _selfTestTrust;
+
     static async Task Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -37,6 +39,7 @@ class Program
         {
             Console.WriteLine($"Starting in-process OPCF server on {SelfTestUrl} ...");
             server = new TestServer(SelfTestPort);
+            _selfTestTrust = cert => cert.Equals(server.Certificate);
             Console.WriteLine("Server started. Security policies:");
             Console.WriteLine("  - None");
             Console.WriteLine("  - Basic256Sha256 (SignAndEncrypt)");
@@ -114,16 +117,17 @@ class Program
         Console.WriteLine("── 1. Basic256Sha256 + Anonymous ──");
         Console.WriteLine("     (RSA-2048/PKCS1-SHA256 OPN, AES-256-CBC MSG, HMAC-SHA256)");
 
-        var certFile = @"C:\Users\skyal\Desktop\tinyuacerts\TinyUa Client.pfx";
+        var certFile = _selfTestTrust == null ? Environment.GetEnvironmentVariable("TINYUA_CLIENT_CERT") : null;
         await using var client = await UaClient
             .ConnectTo(url)
             .WithSecurity("Basic256Sha256")
             .WithSecurity(opts =>
             {
+                opts.ServerCertificateValidator = _selfTestTrust;
                 opts.Certificate = new CertificateOptions
                 {
                     CertificatePath = certFile,
-                    AutoGenerate = false
+                    AutoGenerate = string.IsNullOrEmpty(certFile)
                 };
             })
             .BuildAndRunAsync();
@@ -152,6 +156,7 @@ class Program
             .ConnectTo(url)
             .WithAppName("TinyUa-Example-A128")
             .WithSecurity("Aes128_Sha256_RsaOaep")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .WithUserName("test", "user123")
             .BuildAndRunAsync();
 
@@ -183,7 +188,7 @@ class Program
             {
                 Policy = "Aes256_Sha256_RsaPss",
                 Mode = TinyUa.Core.Security.MessageSecurityMode.SignAndEncrypt,
-                AutoAcceptServerCertificate = true,
+                ServerCertificateValidator = _selfTestTrust,
                 Certificate = new CertificateOptions { AutoGenerate = true },
             },
         };
@@ -216,6 +221,7 @@ class Program
         await using var client = await UaClient
             .ConnectTo(url)
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         // (a) Single value with implicit string-to-NodeId conversion
@@ -261,6 +267,7 @@ class Program
         await using var client = await UaClient
             .ConnectTo(url)
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         // (a) Single write via string NodeId (read-only server node → BadUserAccessDenied)
@@ -314,6 +321,7 @@ class Program
         await using var client = await UaClient
             .ConnectTo(url)
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         // Browse the Objects folder (i=85) — default: forward, max 100 refs
@@ -347,6 +355,7 @@ class Program
         await using var client = await UaClient
             .ConnectTo(url)
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         // Request at most 3 references at a time to force a continuation point.
@@ -399,6 +408,7 @@ class Program
             .ConnectTo(url)
             .WithAppName("TinyUa-Example-Sub")
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         Console.WriteLine($"  Connected: {client.IsConnected}, Session: {client.SessionId}");
@@ -430,6 +440,7 @@ class Program
             .ConnectTo(url)
             .WithAppName("TinyUa-Example-SubMulti")
             .WithSecurity("Basic256Sha256")
+            .WithSecurity(opts => opts.ServerCertificateValidator = _selfTestTrust)
             .BuildAndRunAsync();
 
         Console.WriteLine($"  Connected: {client.IsConnected}, Session: {client.SessionId}");
@@ -460,6 +471,9 @@ internal sealed class TestServer : IDisposable
     private readonly StandardServer _server;
     private readonly string _certStorePath;
 
+    public System.Security.Cryptography.X509Certificates.X509Certificate2 Certificate =>
+        _app.ApplicationConfiguration.SecurityConfiguration.ApplicationCertificate.Certificate;
+
     public TestServer(int port)
     {
         _certStorePath = Path.Combine(Path.GetTempPath(), $"TinyUaExampleServer_{Guid.NewGuid():N}");
@@ -475,8 +489,9 @@ internal sealed class TestServer : IDisposable
         };
         _server = new ExampleTestServer();
 
-        _app.CheckApplicationInstanceCertificate(silent: false, minimumKeySize: 2048)
-            .GetAwaiter().GetResult();
+        var id = config.SecurityConfiguration.ApplicationCertificate;
+        id.Certificate = CertificateFactory.CreateCertificate(config.ApplicationUri, config.ApplicationName,
+            id.SubjectName, new[] { "localhost", "127.0.0.1", System.Net.Dns.GetHostName() }).CreateForRSA();
         _app.Start(_server).GetAwaiter().GetResult();
     }
 

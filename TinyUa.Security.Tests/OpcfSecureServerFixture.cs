@@ -33,6 +33,7 @@ public sealed class OpcfSecureServerFixture : IDisposable
     public const string UserPassword = "user123";
 
     private readonly TestServer _server;
+    internal int UserNameAttempts => _server.UserNameAttempts;
     private readonly ApplicationInstance _app;
     private readonly string _certStorePath;
 
@@ -47,13 +48,14 @@ public sealed class OpcfSecureServerFixture : IDisposable
         // trace listener also helps when running `dotnet test` at the command line.
         Trace.Listeners.Add(new ConsoleTraceListener());
 
-        // Per-run directory cert store under the temp folder. OPCF auto-creates a
-        // self-signed cert here on first run and reuses it. Cleaning the directory
-        // up front avoids stale-cert issues across runs.
+        // Only trust the ephemeral certificate created for this loopback fixture.
         _certStorePath = Path.Combine(Path.GetTempPath(), $"TinyUaTestServer_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_certStorePath);
 
         var config = BuildConfiguration();
+        var id = config.SecurityConfiguration.ApplicationCertificate;
+        id.Certificate = CertificateFactory.CreateCertificate(config.ApplicationUri, config.ApplicationName,
+            id.SubjectName, new[] { "localhost", "127.0.0.1", System.Net.Dns.GetHostName() }).CreateForRSA();
 
         _app = new ApplicationInstance
         {
@@ -67,20 +69,6 @@ public sealed class OpcfSecureServerFixture : IDisposable
         _server = new TestServer();
         try
         {
-            // ApplicationInstance.Start(ServerBase) does NOT auto-create/load the instance
-            // certificate — it just calls server.Start(config). The canonical OPCF pattern
-            // (see NetCoreConsoleServer sample) is to call CheckApplicationInstanceCertificate
-            // first, which loads the cert from the store or creates a self-signed one if
-            // missing (DisableCertificateAutoCreation=false) and assigns it to
-            // config.SecurityConfiguration.ApplicationCertificate.Certificate. Without this,
-            // ServerBase.OnServerStarting throws "Server does not have an instance certificate
-            // assigned" (StatusCode=0x80890000).
-            bool certCreated = _app
-                .CheckApplicationInstanceCertificate(silent: false, minimumKeySize: 2048)
-                .GetAwaiter().GetResult();
-            Trace.WriteLine($"[Fixture] CheckApplicationInstanceCertificate completed. CertCreated={certCreated}.");
-
-            // Now start the server — OnServerStarting will find the cert already assigned.
             _app.Start(_server).GetAwaiter().GetResult();
         }
         catch (Exception ex)
@@ -209,6 +197,9 @@ public sealed class OpcfSecureServerFixture : IDisposable
 /// </summary>
 internal sealed class TestServer : StandardServer
 {
+    private int _userNameAttempts;
+    internal int UserNameAttempts => Volatile.Read(ref _userNameAttempts);
+
     protected override SessionManager CreateSessionManager(IServerInternal server, ApplicationConfiguration configuration)
     {
         var manager = base.CreateSessionManager(server, configuration);
@@ -217,10 +208,11 @@ internal sealed class TestServer : StandardServer
     }
 
     // ImpersonateEventHandler signature is (Session session, ImpersonateEventArgs args).
-    private static void OnImpersonateUser(Session session, ImpersonateEventArgs args)
+    private void OnImpersonateUser(Session session, ImpersonateEventArgs args)
     {
         if (args.NewIdentity is UserNameIdentityToken userNameToken)
         {
+            Interlocked.Increment(ref _userNameAttempts);
             string actualPassword;
             try
             {

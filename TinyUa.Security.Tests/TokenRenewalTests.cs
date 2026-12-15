@@ -50,6 +50,19 @@ public class TokenRenewalTests
     }
 
     [Fact]
+    public void ExpiredCurrentAndPreviousTokensAreRejectedAfterTransitAllowance()
+    {
+        var sender = Open(Token(1, DateTime.UtcNow));
+        foreach (bool renewed in new[] { false, true })
+        {
+            var receiver = Open(Token(1, DateTime.UtcNow, 100));
+            receiver.SecurityToken.InstalledTicks = Environment.TickCount64 - 200;
+            if (renewed) receiver.InstallRenewedToken(Token(2, DateTime.UtcNow), null, null);
+            Assert.Equal(0x80870000u, Assert.Throws<UaException>(() => Deliver(sender, receiver)).StatusCode);
+        }
+    }
+
+    [Fact]
     public void IdleBetweenTwoRenewalsStillAcceptsPreviousGenerationUntilFirstNewReply()
     {
         var pair = CertificateGenerator.CreateSelfSigned("RenewalTest", "urn:tinyua:renewal");

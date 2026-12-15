@@ -364,7 +364,8 @@ namespace TinyUa.Client.Subscriptions
             Interlocked.Increment(ref _droppedNotificationMessages);
             lock (_lock)
             {
-                if (item.HasNotifications && item.Generation == _generation) Acknowledge(item.SequenceNumber);
+                if (item.HasNotifications && item.Generation == _generation)
+                    RecordSequence(item.SequenceNumber, item.PublishResponse?.Parameters.AvailableSequenceNumbers.Length != 0);
             }
             _logger.LogWarning($"Subscription {SubscriptionId}: notification dispatch queue is full; dropped PublishResponse seq={item.SequenceNumber} ({_dispatchOptions.OverflowPolicy})");
             if (item.PublishResponse == null)
@@ -375,10 +376,15 @@ namespace TinyUa.Client.Subscriptions
         private static bool IsNewer(uint sequence, uint previous)
             => previous == 0 || unchecked(sequence - previous) is > 0 and < 0x80000000u;
 
-        private void Acknowledge(uint sequenceNumber)
+        private void RecordSequence(uint sequenceNumber, bool acknowledge)
         {
             if (sequenceNumber == 0) return;
-            _acknowledgements.Add(sequenceNumber);
+            if (acknowledge) _acknowledgements.Add(sequenceNumber);
+            else
+            {
+                _acknowledgements.Clear();
+                _acknowledgementsInFlight.Clear();
+            }
             if (IsNewer(sequenceNumber, _lastSequenceNumber)) _lastSequenceNumber = sequenceNumber;
         }
 
@@ -439,7 +445,8 @@ namespace TinyUa.Client.Subscriptions
             {
                 response.ResponseHeader.ServiceResult.Check();
 
-                ProcessNotification(response.Parameters.NotificationMessage, generation);
+                ProcessNotification(response.Parameters.NotificationMessage, generation,
+                    response.Parameters.AvailableSequenceNumbers.Length > 0);
             }
             catch (Exception ex)
             {
@@ -462,7 +469,7 @@ namespace TinyUa.Client.Subscriptions
             var publish = response.Parameters;
             var current = publish.NotificationMessage.SequenceNumber;
             if (current == 0) return;
-            for (int count = 0; count < 1000; count++)
+            while (!_dispatchCancellation.IsCancellationRequested)
             {
                 uint missing;
                 NotificationMessage? message;
@@ -499,12 +506,12 @@ namespace TinyUa.Client.Subscriptions
                     }
                 }
                 if (message.SequenceNumber != missing || message.NotificationData.Count == 0) return;
-                try { ProcessNotification(message, generation); }
+                try { ProcessNotification(message, generation, publish.AvailableSequenceNumbers.Length > 0); }
                 catch (UaException ex) { RaisePublishError(ex); return; }
             }
         }
 
-        private void ProcessNotification(NotificationMessage message, int? generation)
+        private void ProcessNotification(NotificationMessage message, int? generation, bool acknowledge = true)
         {
             if (message.NotificationData.Count == 0)
             {
@@ -564,7 +571,7 @@ namespace TinyUa.Client.Subscriptions
                     }
                     _lastDeliveredSequence = sequence;
                     if (sequence == _failedSequence) _failedSequence = 0;
-                    Acknowledge(sequence);
+                    RecordSequence(sequence, acknowledge);
                 }
             }
 
@@ -574,7 +581,7 @@ namespace TinyUa.Client.Subscriptions
             }
             if (statusChange is { IsGood: false } status)
             {
-                if (status.Value is 0x800A0000 or 0x80280000) Invalidate();
+                if (status.Code is 0x800A0000 or 0x80280000) Invalidate();
                 throw new UaException(status.Value, $"Subscription {SubscriptionId}: {status.GetStatusText()}");
             }
             if (changes == null) return;
@@ -603,7 +610,7 @@ namespace TinyUa.Client.Subscriptions
                 if (!CanReuse || (generation.HasValue && generation.Value != _generation)
                     || !MonitoredItems.TryGetValue(clientHandle, out item))
                     return;
-                capturedValue = value?.Value?.Value;
+                capturedValue = status.IsBad ? null : value?.Value?.Value;
                 capturedSourceTs = value?.SourceTimestamp;
                 if ((refresh || item.FromRefresh) && capturedSourceTs.HasValue && item.LastSourceTime.HasValue)
                 {
@@ -672,7 +679,7 @@ namespace TinyUa.Client.Subscriptions
                         if (results.Length != 1) throw new UaException(0x80070000, "Delete subscription result count mismatch.");
                         results[0].Check();
                     }
-                    catch (UaException ex) when (ex.StatusCode == 0x80280000) { }
+                    catch (UaException ex) when (ex.Code == 0x80280000) { }
                 }
                 Invalidate();
             }

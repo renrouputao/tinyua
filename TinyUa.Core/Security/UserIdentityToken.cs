@@ -2,7 +2,9 @@ using System;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
-using TinyUa.Core.Security.Policies;
+using TinyUa.Core.Binary;
+using TinyUa.Core.Types;
+using System.Buffers.Binary;
 
 namespace TinyUa.Core.Security
 {
@@ -117,15 +119,17 @@ namespace TinyUa.Core.Security
                 SecurityPolicyUri = securityPolicyUri
             };
 
-            if (serverNonce != null && serverCertificate != null
-                && !string.IsNullOrEmpty(securityPolicyUri)
-                && SecurityPolicyFactory.IsSecurePolicy(securityPolicyUri))
+            if (string.IsNullOrEmpty(securityPolicyUri) || !SecurityPolicyFactory.IsSecurePolicy(securityPolicyUri))
+                return token;
+            try
             {
+                if (serverNonce is not { Length: >= 32 and <= 128 } || serverCertificate is not { Length: > 0 })
+                    throw new CryptographicException("A valid session nonce and server certificate are required.");
                 (token.Password, token.EncryptionAlgorithm) =
-                    EncryptPassword(passwordBytes, serverNonce, serverCertificate, securityPolicyUri);
+                    EncryptPassword(passwordBytes, serverNonce, serverCertificate, SecurityPolicyFactory.NormalizePolicyUri(securityPolicyUri));
+                return token;
             }
-
-            return token;
+            finally { CryptographicOperations.ZeroMemory(passwordBytes); }
         }
 
         /// <summary>
@@ -140,48 +144,86 @@ namespace TinyUa.Core.Security
         private static (byte[] encrypted, string algorithmUri) EncryptPassword(
             byte[] password, byte[] serverNonce, byte[] serverCertificate, string securityPolicyUri)
         {
-            var plain = new byte[password.Length + serverNonce.Length];
-            Buffer.BlockCopy(password, 0, plain, 0, password.Length);
-            Buffer.BlockCopy(serverNonce, 0, plain, password.Length, serverNonce.Length);
-
-            var lengthPrefixed = new byte[4 + plain.Length];
-            lengthPrefixed[0] = (byte)(plain.Length & 0xFF);
-            lengthPrefixed[1] = (byte)((plain.Length >> 8) & 0xFF);
-            lengthPrefixed[2] = (byte)((plain.Length >> 16) & 0xFF);
-            lengthPrefixed[3] = (byte)((plain.Length >> 24) & 0xFF);
-            Buffer.BlockCopy(plain, 0, lengthPrefixed, 4, plain.Length);
-
-            var cert = new X509Certificate2(serverCertificate);
+            using var cert = new X509Certificate2(serverCertificate);
             using var rsa = cert.GetRSAPublicKey()
-                ?? throw new CryptographicException("Server certificate has no RSA public key.");
+                ?? throw new CryptographicException("Server certificate requires an RSA public key.");
+            if (rsa.KeySize is < 2048 or > 4096)
+                throw new CryptographicException("Invalid server public key size.");
+            bool pss = securityPolicyUri.EndsWith("#Aes256_Sha256_RsaPss", StringComparison.Ordinal);
+            bool aes128 = securityPolicyUri.EndsWith("#Aes128_Sha256_RsaOaep", StringComparison.Ordinal);
+            if (!pss && !aes128 && !securityPolicyUri.EndsWith("#Basic256Sha256", StringComparison.Ordinal))
+                throw new NotSupportedException($"Unsupported user token policy {securityPolicyUri}");
+            var padding = pss ? RSAEncryptionPadding.OaepSHA256 : RSAEncryptionPadding.OaepSHA1;
+            var algorithm = pss ? "http://opcfoundation.org/UA/security/rsa-oaep-sha2-256"
+                : "http://www.w3.org/2001/04/xmlenc#rsa-oaep";
+            if (password.Length > 64)
+                return (EncryptLongSecret(password, serverNonce, securityPolicyUri, cert, rsa, padding, aes128 ? 16 : 32), algorithm);
 
-            RSAEncryptionPadding padding;
-            string algorithmUri;
-            if (securityPolicyUri.EndsWith("#Aes256_Sha256_RsaPss"))
+            var data = new byte[4 + password.Length + serverNonce.Length];
+            try
             {
-                padding = RSAEncryptionPadding.OaepSHA256;
-                algorithmUri = "http://opcfoundation.org/UA/security/rsa-oaep-sha2-256";
+                BinaryPrimitives.WriteInt32LittleEndian(data, data.Length - 4);
+                password.CopyTo(data, 4);
+                serverNonce.CopyTo(data, 4 + password.Length);
+                int capacity = rsa.KeySize / 8 - (pss ? 66 : 42);
+                if (data.Length <= capacity) return (rsa.Encrypt(data, padding), algorithm);
+                var cipher = new byte[2 * (rsa.KeySize / 8)];
+                rsa.Encrypt(data.AsSpan(0, capacity), cipher, padding);
+                rsa.Encrypt(data.AsSpan(capacity), cipher.AsSpan(rsa.KeySize / 8), padding);
+                return (cipher, algorithm);
             }
-            else
+            finally { CryptographicOperations.ZeroMemory(data); }
+        }
+
+        // OPC 10000-4 §7.40.2.4, RsaEncryptedSecret. The signature covers the
+        // complete serialized header (including final length) and encrypted payload.
+        private static byte[] EncryptLongSecret(byte[] password, byte[] nonce, string policy,
+            X509Certificate2 cert, RSA rsa, RSAEncryptionPadding padding, int keyLength)
+        {
+            byte[] signingKey = RandomNumberGenerator.GetBytes(32);
+            byte[] cipherKey = RandomNumberGenerator.GetBytes(keyLength);
+            byte[] iv = RandomNumberGenerator.GetBytes(16);
+            using var keys = new BinaryEncoder();
+            using var payload = new BinaryEncoder(checked(password.Length + nonce.Length + 26));
+            try
             {
-                padding = RSAEncryptionPadding.OaepSHA1;
-                algorithmUri = "http://www.w3.org/2001/04/xmlenc#rsa-oaep";
+                keys.WriteByteString(signingKey);
+                keys.WriteByteString(cipherKey);
+                keys.WriteByteString(iv);
+                var wrapped = rsa.Encrypt(keys.GetBuffer().AsSpan(), padding);
+                payload.WriteByteString(nonce);
+                payload.WriteByteString(password);
+                int pad = (16 - ((payload.Length + 2) % 16)) % 16;
+                for (int i = 0; i < pad; i++) payload.WriteByte((byte)pad);
+                payload.WriteUInt16((ushort)pad);
+                using var aes = Aes.Create();
+                aes.Key = cipherKey;
+                var encrypted = aes.EncryptCbc(payload.GetBuffer().AsSpan(), iv, PaddingMode.None);
+
+                using var message = new BinaryEncoder();
+                NodeIdCodec.Encode(message, new NodeId(17545u));
+                message.WriteByte(1);
+                int lengthOffset = message.Length;
+                message.WriteInt32(0);
+                message.WriteString(policy);
+                message.WriteByteString(SHA1.HashData(cert.RawData));
+                message.WriteDateTime(DateTime.UtcNow);
+                message.WriteUInt16(checked((ushort)wrapped.Length));
+                message.WriteBytes(wrapped);
+                message.WriteBytes(encrypted);
+                var signed = message.GetBuffer().AsSpan();
+                BinaryPrimitives.WriteInt32LittleEndian(signed[lengthOffset..], checked(signed.Length - lengthOffset - 4 + 32));
+                message.WriteBytes(HMACSHA256.HashData(signingKey, signed));
+                return message.ToByteArray();
             }
-
-            int keySizeBytes = rsa.KeySize / 8;
-            int oaepOverhead = padding == RSAEncryptionPadding.OaepSHA256 ? 66 : 42;
-            int plainBlockSize = keySizeBytes - oaepOverhead;
-
-            var cipher = new List<byte>(keySizeBytes);
-            for (int offset = 0; offset < lengthPrefixed.Length; offset += plainBlockSize)
+            finally
             {
-                int len = Math.Min(plainBlockSize, lengthPrefixed.Length - offset);
-                var block = new byte[len];
-                Buffer.BlockCopy(lengthPrefixed, offset, block, 0, len);
-                cipher.AddRange(rsa.Encrypt(block, padding));
+                keys.Clear();
+                payload.Clear();
+                CryptographicOperations.ZeroMemory(signingKey);
+                CryptographicOperations.ZeroMemory(cipherKey);
+                CryptographicOperations.ZeroMemory(iv);
             }
-
-            return (cipher.ToArray(), algorithmUri);
         }
     }
 }

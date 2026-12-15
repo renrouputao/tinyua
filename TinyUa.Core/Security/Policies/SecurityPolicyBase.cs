@@ -48,7 +48,8 @@ namespace TinyUa.Core.Security.Policies
             SenderCertificate = localCert.Export(X509ContentType.Cert);
 
             using var sha1 = SHA1.Create();
-            ReceiverThumbprint = sha1.ComputeHash(remoteCert.RawData);
+            ReceiverCertificate = remoteCert.RawData;
+            ReceiverThumbprint = sha1.ComputeHash(ReceiverCertificate);
 
             var localPrivate = localCert.GetRSAPrivateKey()
                 ?? throw new CryptographicException(
@@ -58,6 +59,8 @@ namespace TinyUa.Core.Security.Policies
             {
                 remotePublic = remoteCert.GetRSAPublicKey()
                     ?? throw new CryptographicException("Remote certificate does not contain an RSA public key.");
+                if (localPrivate.KeySize is < 2048 or > 4096 || remotePublic.KeySize is < 2048 or > 4096)
+                    throw new CryptographicException("The selected security policy requires RSA keys of 2048 to 4096 bits.");
                 _asymmetricSignatureSize = localPrivate.KeySize / 8;
                 _asymmetric = CreateAsymmetricCryptography(localPrivate, remotePublic);
                 _symmetric = new AesCryptography(SignatureKeySize, SymmetricKeySize, 16, mode);

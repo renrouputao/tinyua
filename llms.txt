@@ -258,8 +258,9 @@ foreach (var endpoint in endpoints)
 User tokens: Anonymous, UserName, X509 Certificate.
 
 Secure endpoints normally discover the server certificate through GetEndpoints.
-`AutoAcceptServerCertificate=false` enables built-in date, EKU, and chain-integrity checks.
-Unknown self-signed roots remain allowed and CRL revocation is not checked.
+Server trust requires a valid chain and platform trust, configured trusted certificates
+or an explicit validation callback. Hostname, ApplicationUri and revocation checks apply
+by default. The legacy AutoAcceptServerCertificate flag cannot grant trust.
 
 ## Buffer and Transport Design
 

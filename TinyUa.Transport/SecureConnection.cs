@@ -47,6 +47,7 @@ namespace TinyUa.Transport
         private int _receiveChunkLimit = MaxIncomingChunkCount;
         private uint _sendMessageLimit;
         private uint _sendChunkLimit;
+        internal uint SessionRequestLimit { get; set; }
 
         internal void SetReceiveLimits(uint messageSize, uint chunkCount)
         {
@@ -57,15 +58,18 @@ namespace TinyUa.Transport
         internal uint ReceiveMessageLimit => (uint)_receiveMessageLimit;
         internal uint ReceiveChunkLimit => (uint)_receiveChunkLimit;
 
-        private void ValidateSend(int bodyLength, int chunks)
+        private void ValidateSend(int bodyLength, int chunks, byte[] messageType)
         {
-            if ((_sendMessageLimit != 0 && bodyLength > _sendMessageLimit)
+            if ((SessionRequestLimit != 0 && bodyLength > SessionRequestLimit && MessageType.Equals(messageType, MessageType.SecureMessage))
+                || (_sendMessageLimit != 0 && bodyLength > _sendMessageLimit)
                 || (_sendChunkLimit != 0 && chunks > _sendChunkLimit))
                 throw new UaException(0x80B80000, "Request exceeds the server's negotiated message/chunk limit.");
         }
         private uint _sequenceNumber;
         private uint? _peerSequenceNumber;
         private readonly List<MessageChunk> _incomingParts;
+        // Returning true transfers all body leases to the receiving request.
+        internal Func<uint, IReadOnlyList<MessageChunk>, bool>? TryTakeResponseChunks { get; set; }
         private bool _isOpen;
         private bool _allowPrevToken;
         private int _maxChunkSize;
@@ -279,6 +283,26 @@ namespace TinyUa.Transport
             return result;
         }
 
+        internal int SymmetricBodyCapacity => MessageChunk.MaxBodySize(SecurityPolicy.SymmetricCryptography, _maxChunkSize);
+
+        internal List<MessageChunk> CreateWriteChunks(ChunkedWriteBuffer pages, uint requestId)
+        {
+            ValidateSend(pages.Length, pages.Count, MessageType.SecureMessage);
+            var chunks = new List<MessageChunk>(pages.Count);
+            var channelId = SecurityToken.ChannelId;
+            var tokenId = SecurityToken.TokenId;
+            for (int i = 0; i < pages.Count; i++)
+            {
+                var chunk = MessageChunk.FromWritePage(SecurityPolicy, pages[i], i == pages.Count - 1);
+                chunk.MessageHeader.ChannelId = channelId;
+                ((SymmetricAlgorithmHeader)chunk.SecurityHeader).TokenId = tokenId;
+                chunk.SequenceHeader.RequestId = requestId;
+                chunk.SequenceHeader.SequenceNumber = NextSequenceNumber();
+                chunks.Add(chunk);
+            }
+            return chunks;
+        }
+
         /// <summary>Builds independently sendable chunks and assigns their sequence numbers.</summary>
         internal List<MessageChunk> CreateMessageChunks(ArraySegment<byte> message, byte[] messageType, uint requestId)
         {
@@ -286,7 +310,7 @@ namespace TinyUa.Transport
             if (capacity <= 0) throw new UaException(0x80B80000, "Negotiated chunk cannot contain a message body.");
             var count = MessageType.Equals(messageType, MessageType.SecureOpen) ? 1
                 : Math.Max(1, checked((int)(((long)message.Count + capacity - 1) / capacity)));
-            ValidateSend(message.Count, count);
+            ValidateSend(message.Count, count, messageType);
             uint channelId = SecurityToken.ChannelId;
             uint tokenId = SecurityToken.TokenId;
 
@@ -333,8 +357,8 @@ namespace TinyUa.Transport
 
         internal byte[] MessageToBinary(ArraySegment<byte> body, byte[]? messageType = null, uint requestId = 0)
         {
-            ValidateSend(body.Count, 1);
             messageType ??= MessageType.SecureMessage;
+            ValidateSend(body.Count, 1, messageType);
 
             if (MessageType.Equals(messageType, MessageType.SecureOpen))
                 return MessageToBinaryCore(body, messageType, requestId);
@@ -382,7 +406,7 @@ namespace TinyUa.Transport
         internal bool TryWriteUnsecuredMessageHeader(
             ArraySegment<byte> body, byte[] messageType, uint requestId, Span<byte> destination)
         {
-            ValidateSend(body.Count, 1);
+            ValidateSend(body.Count, 1, messageType);
             if (destination.Length < 24
                 || MessageType.Equals(messageType, MessageType.SecureOpen)
                 || SecurityPolicy.SymmetricCryptography.SignatureSize != 0
@@ -421,6 +445,8 @@ namespace TinyUa.Transport
 
             if (header.IsSecureMessage || header.IsSecureClose)
             {
+                if (header.ChannelId != SecurityToken.ChannelId)
+                    throw new UaException(0x80220000, "Unrecognized secure channel.");
                 var decoder = new BinaryDecoder(body.Array, body.Offset, body.Count);
                 var securityHeader = SymmetricAlgorithmHeader.Decode(decoder);
                 var chunk = new MessageChunk(SecurityPolicy.SymmetricCryptography)
@@ -438,6 +464,8 @@ namespace TinyUa.Transport
 
             if (header.IsSecureOpen)
             {
+                if (_isOpen && header.ChannelId != SecurityToken.ChannelId)
+                    throw new UaException(0x80220000, "Renewal used a different secure channel.");
                 var chunk = MessageChunk.FromHeaderAndBody(SecurityPolicy, header,
                     new BinaryDecoder(body.Array, body.Offset, body.Count));
                 return Receive(chunk);
@@ -479,24 +507,20 @@ namespace TinyUa.Transport
 
         private void CheckSymmetricHeader(SymmetricAlgorithmHeader header)
         {
+            if (_isOpen && header.TokenId == SecurityToken.TokenId) CheckTokenLifetime(SecurityToken);
             if (header.TokenId != SecurityToken.TokenId)
             {
                 if (NextSecurityToken.TokenId == 0 || header.TokenId != NextSecurityToken.TokenId)
                 {
-                    if (_allowPrevToken && header.TokenId == PrevSecurityToken.TokenId)
+                    if (_allowPrevToken && PrevSecurityToken.TokenId != 0 && header.TokenId == PrevSecurityToken.TokenId)
                     {
-                        // Local monotonic clock only: the peer's CreatedAt may be skewed by
-                        // tens of minutes on PLCs, which rejected legitimate old-token replies.
-                        var expiresAt = PrevSecurityToken.InstalledTicks + (long)(PrevSecurityToken.RevisedLifetime * 1.25);
-                        if (Environment.TickCount64 > expiresAt)
-                        {
-                            throw new UaException(0x80000000, $"Security token {header.TokenId} has timed out");
-                        }
+                        CheckTokenLifetime(PrevSecurityToken);
                         return;
                     }
-                    throw new UaException(0x80000000, $"Invalid security token id: {header.TokenId}");
+                    throw new UaException(0x80870000, $"Invalid security token id: {header.TokenId}");
                 }
 
+                CheckTokenLifetime(NextSecurityToken);
                 RevolveTokens();
                 RetirePreviousToken();
             }
@@ -520,6 +544,13 @@ namespace TinyUa.Transport
             PrevSecurityToken.CreatedAt = DateTime.MinValue;
             PrevSecurityToken.InstalledTicks = 0;
             PrevSecurityToken.RevisedLifetime = 0;
+        }
+
+        private static void CheckTokenLifetime(ChannelSecurityToken token)
+        {
+            // Include the receiver's 25% transit allowance and avoid server clock skew.
+            if (Environment.TickCount64 - token.InstalledTicks > token.RevisedLifetime * 1.25)
+                throw new UaException(0x80870000, "Secure channel token expired.");
         }
 
         private void ClearIncoming()
@@ -556,7 +587,16 @@ namespace TinyUa.Transport
                     return null;
                 }
                 if (chunk.MessageHeader.ChunkType == ChunkType.Single)
+                {
+                    if (_incomingMessageSize >= 256 * 1024 && _incomingParts.Count > 1 &&
+                        chunk.MessageHeader.IsSecureMessage &&
+                        TryTakeResponseChunks?.Invoke(chunk.SequenceHeader.RequestId, _incomingParts) == true)
+                    {
+                        _incomingParts.Clear();
+                        return null;
+                    }
                     return new Message(_incomingParts, _incomingMessageSize);
+                }
 
                 throw new UaException(0x80000000, $"Unsupported chunk type: {(char)chunk.MessageHeader.ChunkType}");
             }
@@ -569,37 +609,28 @@ namespace TinyUa.Transport
 
         private void CheckIncomingChunk(MessageChunk chunk)
         {
-            if (!chunk.MessageHeader.IsSecureOpen)
-            {
-                if (chunk.MessageHeader.ChannelId != SecurityToken.ChannelId)
-                {
-                    throw new UaException(0x80000000, $"Wrong channel id: {chunk.MessageHeader.ChannelId}");
-                }
-            }
-
             if (_incomingParts.Count > 0)
             {
                 if (_incomingParts[0].SequenceHeader.RequestId != chunk.SequenceHeader.RequestId)
                 {
-                    throw new UaException(0x80000000, $"Wrong request id: {chunk.SequenceHeader.RequestId}");
+                    throw new UaException(0x80130000, $"Wrong request id: {chunk.SequenceHeader.RequestId}");
                 }
             }
 
             var seqNum = chunk.SequenceHeader.SequenceNumber;
-            if (!chunk.MessageHeader.IsSecureOpen && _peerSequenceNumber.HasValue)
+            if (_peerSequenceNumber.HasValue)
             {
-                // A valid peer sequence number must be strictly greater than the last one,
-                // except for a single permitted rollover near uint.MaxValue (OPC UA Part 6).
+                // All supported policies use legacy sequence numbers, including Renew.
                 const uint maxRolloverSequenceNumber = 1024;
 
-                bool isIncreasing = seqNum > _peerSequenceNumber.Value;
+                bool isIncreasing = seqNum == unchecked(_peerSequenceNumber.Value + 1);
                 bool isWrap = _peerSequenceNumber.Value > RolloverThreshold
                     && seqNum < maxRolloverSequenceNumber;
 
                 if (!isIncreasing && !isWrap)
                 {
                     throw new UaException(0x80880000,
-                        $"Out-of-order sequence number: got {seqNum}, expected > {_peerSequenceNumber.Value}");
+                        $"Out-of-order sequence number {seqNum} after {_peerSequenceNumber.Value}");
                 }
             }
             _peerSequenceNumber = seqNum;

@@ -25,6 +25,8 @@ namespace TinyUa.Core.Binary
                 return;
             }
 
+            if (nodeId.ServerUri != null)
+                throw new UaException(0x80060000, "Resolve the server URI to a server index before binary encoding.");
             bool hasNamespaceUri = !string.IsNullOrEmpty(nodeId.NamespaceUri);
             bool hasServerIndex = nodeId.ServerIndex > 0;
 
@@ -193,6 +195,8 @@ namespace TinyUa.Core.Binary
             }
 
             byte encodingByte = (byte)variant.VariantType;
+            if (encodingByte >= 26)
+                throw new UaException(0x80060000, "Reserved Variant type identifiers cannot be encoded.");
 
             if (variant.IsArray)
             {
@@ -400,6 +404,8 @@ namespace TinyUa.Core.Binary
             var type = (VariantType)(encodingByte & 0x3F);
             bool isArray = (encodingByte & 0x80) != 0;
             bool hasDimensions = (encodingByte & 0x40) != 0;
+            // Part 6 §5.2.2.16. Preserve the original type ID while reading its opaque payload.
+            var wireType = (byte)type is >= 26 and <= 31 ? VariantType.ByteString : type;
 
             if (type == VariantType.Null)
             {
@@ -410,11 +416,11 @@ namespace TinyUa.Core.Binary
 
             if (isArray)
             {
-                value = DecodeArrayValue(decoder, type);
+                value = DecodeArrayValue(decoder, wireType);
             }
             else
             {
-                value = DecodeScalarValue(decoder, type);
+                value = DecodeScalarValue(decoder, wireType);
             }
 
             int[]? dimensions = null;

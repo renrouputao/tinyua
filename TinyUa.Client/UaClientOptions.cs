@@ -180,15 +180,24 @@ namespace TinyUa.Client
         /// <summary>DER/PEM server certificate path when automatic discovery is disabled.</summary>
         public string? ServerCertificatePath { get; set; }
 
-        /// <summary>Optional application trust check, applied after built-in validation.</summary>
+        /// <summary>Optional application trust decision. A rejection always fails validation.</summary>
         public Func<System.Security.Cryptography.X509Certificates.X509Certificate2, bool>? ServerCertificateValidator { get; set; }
 
-        /// <summary>
-        /// Skip built-in date, EKU and chain-integrity checks. Default <c>true</c>.
-        /// Built-in checks allow unknown roots and do not check CRLs, hostnames or application URIs.
-        /// ServerCertificateValidator, when supplied, always runs and can enforce application trust.
-        /// </summary>
-        public bool AutoAcceptServerCertificate { get; set; } = true;
+        /// <summary>Legacy compatibility flag. Trust must be established by the platform, a configured
+        /// certificate or ServerCertificateValidator. Setting this flag alone does not establish trust.</summary>
+        public bool AutoAcceptServerCertificate { get; set; }
+
+        /// <summary>Trusted leaf or root CA certificates in DER or PEM files. Reloaded on renewal.</summary>
+        public string[] TrustedCertificatePaths { get; set; } = [];
+
+        /// <summary>Intermediate CA certificates for chain building. These do not confer trust.</summary>
+        public string[] IssuerCertificatePaths { get; set; } = [];
+
+        /// <summary>Check revocation of CA-issued certificates. Default true.</summary>
+        public bool CheckCertificateRevocation { get; set; } = true;
+
+        /// <summary>Allow an administrator-approved hostname mismatch and log it.</summary>
+        public bool AllowServerHostNameMismatch { get; set; }
 
         /// <summary>Creates a deep copy of these security options.</summary>
         public SecurityOptions Clone() => new()
@@ -200,6 +209,10 @@ namespace TinyUa.Client
             AutoDiscoverServerCertificate = AutoDiscoverServerCertificate,
             ServerCertificatePath = ServerCertificatePath,
             ServerCertificateValidator = ServerCertificateValidator,
+            TrustedCertificatePaths = TrustedCertificatePaths.ToArray(),
+            IssuerCertificatePaths = IssuerCertificatePaths.ToArray(),
+            CheckCertificateRevocation = CheckCertificateRevocation,
+            AllowServerHostNameMismatch = AllowServerHostNameMismatch,
             AutoAcceptServerCertificate = AutoAcceptServerCertificate
         };
     }

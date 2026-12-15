@@ -51,6 +51,42 @@ public partial class Subscription
 
     internal bool NeedsRefresh => _failedSequence != 0 || _refreshPending != null;
 
+    internal bool BelongsTo(NodeId? session) { lock (_lock) return ReferenceEquals(_sessionId, session); }
+
+    private uint[] _transferHistory = [];
+
+    internal uint NextTransferredSequence(uint missing)
+    {
+        lock (_lock)
+        {
+            uint next = 0;
+            // A transferred retransmission queue can have holes. Choose the nearest
+            // available successor, including across UInt32 rollover.
+            foreach (var sequence in _transferHistory)
+            {
+                if (sequence != 0 && IsNewer(sequence, missing) && (next == 0 || IsNewer(next, sequence)))
+                    next = sequence;
+            }
+            if (next == 0) _transferHistory = [];
+            return next;
+        }
+    }
+
+    internal void AdoptTransfer(NodeId? session, uint[] available)
+    {
+        lock (_lock)
+        {
+            if (!CanReuse) return;
+            _sessionId = session;
+            _transferHistory = available;
+            _acknowledgementsInFlight.Clear();
+            _acknowledgements.Clear();
+            foreach (var sequence in available)
+                if (sequence != 0 && !IsNewer(sequence, _lastDeliveredSequence))
+                    _acknowledgements.Add(sequence);
+        }
+    }
+
     internal bool HasPendingRecoveryWork
     {
         get { lock (_lock) return NeedsRefresh || _queuedNotifications.Count != 0; }
@@ -112,7 +148,7 @@ public partial class Subscription
         {
             await RefreshCurrentValuesAsync(item.Generation, true, lifetime.Token).ConfigureAwait(false);
         }
-        catch (UaException ex) when (ex.StatusCode != 0x800A0000 && !UaClient.IsConnectionError(ex))
+        catch (UaException ex) when (ex.Code != 0x800A0000 && !UaClient.IsConnectionError(ex))
         {
             // A rejected Read must not trap an otherwise usable session in a reconnect loop.
             // Keep the remaining handles pending for the next live response.
@@ -149,7 +185,7 @@ public partial class Subscription
             {
                 results = await _router.ReadCurrentValuesAsync(nodes, ct).ConfigureAwait(false);
             }
-            catch (UaException ex) when (count > 1 && ex.StatusCode is 0x80100000 or 0x80B80000 or 0x80B90000)
+            catch (UaException ex) when (count > 1 && ex.Code is 0x80100000 or 0x80B80000 or 0x80B90000)
             {
                 batchSize = count / 2;
                 continue;

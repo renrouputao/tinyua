@@ -40,7 +40,36 @@ namespace TinyUa.Client.Connection
         private Exception? _writeFailure;
         private uint _maxReceivePacketSize = 65536;
         private uint _requestId;
+        // A late reply to a cancelled call is legitimate. Bound retained IDs even
+        // when a peer never sends the missing replies.
+        private readonly Queue<uint> _retiredOrder = new();
+        private readonly HashSet<uint> _retiredRequests = new();
+
+        private bool RetireRequest(uint id, bool sentWithoutCallback = false)
+        {
+            lock (_retiredOrder)
+            {
+                if (!sentWithoutCallback && !_callbacks.TryRemove(id, out _)) return false;
+                if (_retiredOrder.Count == 4096) _retiredRequests.Remove(_retiredOrder.Dequeue());
+                _retiredOrder.Enqueue(id);
+                _retiredRequests.Add(id);
+                return true;
+            }
+        }
+
+        private void CheckLateResponse(uint id)
+        {
+            lock (_retiredOrder)
+            {
+                if (_retiredRequests.Remove(id) || !_running) return;
+            }
+            throw new UaException(0x80130000, "Unexpected response request identifier.");
+        }
         private uint _revisedChannelLifetime;
+        private uint _ackProtocolVersion;
+        private uint _openChannelId;
+        internal uint SessionRequestLimit { set => _connection.SessionRequestLimit = value; }
+        internal uint ReceiveMessageLimit => _connection.ReceiveMessageLimit;
         private long _lastRequestTicks = Environment.TickCount64;
 
         internal NodeId AuthenticationToken { get; set; }
@@ -53,7 +82,7 @@ namespace TinyUa.Client.Connection
             _timeout = timeout;
             _securityPolicy = securityPolicy ?? new NoneSecurityPolicy();
             _callbacks = new ConcurrentDictionary<uint, TaskCompletionSource<byte[]>>();
-            _connection = new SecureConnection(_securityPolicy);
+            _connection = new SecureConnection(_securityPolicy) { TryTakeResponseChunks = TryTakeReadChunks };
             _logger = logger ?? NullLogger.Instance;
             AuthenticationToken = new NodeId();
             DebugMode = false;
@@ -123,7 +152,8 @@ namespace TinyUa.Client.Connection
         /// NetworkStream completes the entire write before the encoder returns to the pool.
         /// </summary>
         private async Task<int> WriteMessageAsync(
-            ArraySegment<byte> body, byte[] messageType, uint requestId, CancellationToken cancellationToken = default)
+            ArraySegment<byte> body, byte[] messageType, uint requestId, CancellationToken cancellationToken = default,
+            ChunkedWriteBuffer? pages = null)
         {
             if (_dead)
                 throw new SocketException((int)SocketError.ConnectionReset);
@@ -132,7 +162,7 @@ namespace TinyUa.Client.Connection
             if (_timeout > 0) deadline.CancelAfter(_timeout);
             try
             {
-                return await WriteMessageCoreAsync(body, messageType, requestId, deadline.Token).ConfigureAwait(false);
+                return await WriteMessageCoreAsync(body, messageType, requestId, deadline.Token, pages).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -146,11 +176,12 @@ namespace TinyUa.Client.Connection
                 CloseTransport();
                 throw new OperationCanceledException("Request write cancelled.", ex, cancellationToken);
             }
-            catch (UaException ex) when (ex.StatusCode == 0x80B80000) { throw; }
+            catch (UaException ex) when (ex.Code == 0x80B80000) { throw; }
             catch (Exception ex) { _writeFailure = ex; CloseTransport(); throw; }
         }
 
-        private async Task<int> WriteMessageCoreAsync(ArraySegment<byte> body, byte[] messageType, uint requestId, CancellationToken cancellationToken)
+        private async Task<int> WriteMessageCoreAsync(ArraySegment<byte> body, byte[] messageType, uint requestId,
+            CancellationToken cancellationToken, ChunkedWriteBuffer? pages)
         {
 
             if (body.Offset == 24 && _connection.TryWriteUnsecuredMessageHeader(
@@ -160,7 +191,8 @@ namespace TinyUa.Client.Connection
                 return 24 + body.Count;
             }
 
-            var chunks = _connection.CreateMessageChunks(body, messageType, requestId);
+            var chunks = pages == null ? _connection.CreateMessageChunks(body, messageType, requestId)
+                : _connection.CreateWriteChunks(pages, requestId);
             int total = 0;
             foreach (var chunk in chunks)
             {
@@ -171,13 +203,20 @@ namespace TinyUa.Client.Connection
             return total;
         }
 
-        private ArraySegment<byte> EncodeRequest<T>(BinaryEncoder encoder, T request, byte[] messageType) where T : IEncodable
+        private ArraySegment<byte> EncodeRequest<T>(BinaryEncoder encoder, T request, byte[] messageType, bool allowPages = false) where T : IEncodable
         {
             // Reserve the None single-frame prefix up front. Chunked requests just skip it.
             int prefix = _securityPolicy.SecurityMode == MessageSecurityMode.None &&
                 !MessageType.Equals(messageType, MessageType.SecureOpen) ? 24 : 0;
             if (prefix != 0) encoder.ReservePrefix(prefix);
+            if (allowPages && request is WriteRequest && MessageType.Equals(messageType, MessageType.SecureMessage))
+                encoder.EnableWritePages(_connection.SymmetricBodyCapacity, prefix);
             request.Encode(encoder);
+            if (encoder.WritePages != null)
+            {
+                encoder.FlushWritePages();
+                return ArraySegment<byte>.Empty;
+            }
             return encoder.GetBuffer().Slice(prefix);
         }
 
@@ -308,6 +347,12 @@ namespace TinyUa.Client.Connection
             {
                 var decoder = new BinaryDecoder(responseBody);
                 var ack = Acknowledge.Decode(decoder);
+                if (ack.ProtocolVersion > hello.ProtocolVersion)
+                {
+                    CloseTransport();
+                    throw new UaException(0x80BE0000, "Unsupported ACK protocol version.");
+                }
+                _ackProtocolVersion = ack.ProtocolVersion;
                 if (ack.SendBufferSize < 8192) throw new UaException(0x80810000, "Invalid server send buffer size.");
                 _maxReceivePacketSize = Math.Min(hello.ReceiveBufferSize, ack.SendBufferSize);
                 _connection.ApplyAcknowledge(ack, hello.SendBufferSize);
@@ -345,10 +390,11 @@ namespace TinyUa.Client.Connection
         }
 
         internal async Task<OpenSecureChannelResult> OpenSecureChannelAsync(OpenSecureChannelParameters parameters,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default, RequestHeader? requestHeader = null)
         {
             var request = new OpenSecureChannelRequest
             {
+                RequestHeader = requestHeader ?? new RequestHeader(),
                 Parameters = parameters
             };
 
@@ -362,6 +408,23 @@ namespace TinyUa.Client.Connection
             var result = OpenSecureChannelResponse.Decode(decoder);
 
             result.ResponseHeader.ServiceResult.Check();
+            var token = result.Parameters.SecurityToken;
+            if (result.Parameters.ServerProtocolVersion != _ackProtocolVersion)
+            {
+                CloseTransport();
+                throw new UaException(0x80BE0000, "OPN and ACK protocol versions differ.");
+            }
+            if (token.ChannelId == 0 || token.ChannelId != _openChannelId || token.TokenId == 0 || token.RevisedLifetime == 0)
+            {
+                CloseTransport();
+                throw new UaException(0x80870000, "Invalid secure channel token.");
+            }
+            if (_securityPolicy.NonceLength > 0 && (result.Parameters.ServerNonce?.Length != _securityPolicy.NonceLength
+                || result.Parameters.ServerNonce.AsSpan().SequenceEqual(_connection.RemoteNonce)))
+            {
+                CloseTransport();
+                throw new UaException(0x80240000, "Invalid or repeated secure channel nonce.");
+            }
 
             // Install the token under the send lock (taken only after the response arrived, so
             // the round trip never blocks other requests). Every chunk is encoded under this lock,
@@ -387,6 +450,12 @@ namespace TinyUa.Client.Connection
             return result.Parameters;
         }
 
+        private static uint NextId(ref uint counter)
+        {
+            var id = Interlocked.Increment(ref counter);
+            return id == 0 ? Interlocked.Increment(ref counter) : id;
+        }
+
         private void StartReceiveLoop()
         {
             if (_receiveTask != null) return;
@@ -398,25 +467,71 @@ namespace TinyUa.Client.Connection
             _receiveTask = ReceiveLoopAsync(_receiveCts.Token);
         }
 
-        internal async Task<byte[]> SendRequestAsync<T>(T request, byte[]? messageType = null, CancellationToken cancellationToken = default) where T : IEncodable
+        // Keep the existing request table and timeout semantics. Only a typed Read
+        // can consume segments. Other services still receive a contiguous byte[].
+        internal sealed class ReadCompletion() : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously), IDisposable
+        {
+            private MessageChunk[]? _parts;
+
+            internal void Deliver(MessageChunk[] parts)
+            {
+                // Cancellation may have disposed the waiter after we removed it
+                // from the request table. The empty array marks that terminal state.
+                if (Interlocked.CompareExchange(ref _parts, parts, null) != null)
+                    Release(parts);
+                TrySetResult(Array.Empty<byte>());
+            }
+
+            internal BinaryDecoder Decoder(byte[] body)
+            {
+                var parts = _parts;
+                if (parts == null) return new BinaryDecoder(body);
+                var segments = new ArraySegment<byte>[parts.Length];
+                for (int i = 0; i < parts.Length; i++) segments[i] = parts[i].Body;
+                return new BinaryDecoder(segments);
+            }
+
+            private static void Release(MessageChunk[] parts)
+            {
+                foreach (var part in parts) part.ReleaseBody();
+            }
+
+            public void Dispose()
+            {
+                var parts = Interlocked.Exchange(ref _parts, Array.Empty<MessageChunk>());
+                if (parts != null) Release(parts);
+            }
+        }
+
+        private bool TryTakeReadChunks(uint id, IReadOnlyList<MessageChunk> parts)
+        {
+            if (!_callbacks.TryGetValue(id, out var pending) || pending is not ReadCompletion read) return false;
+            var owned = parts.ToArray();
+            if (!_callbacks.TryRemove(new KeyValuePair<uint, TaskCompletionSource<byte[]>>(id, read))) return false;
+            read.Deliver(owned);
+            return true;
+        }
+
+        internal async Task<byte[]> SendRequestAsync<T>(T request, byte[]? messageType = null, CancellationToken cancellationToken = default,
+            ReadCompletion? readCompletion = null) where T : IEncodable
         {
             cancellationToken.ThrowIfCancellationRequested();
             messageType ??= MessageType.SecureMessage;
 
             var encoder = RentEncoder();
             ArraySegment<byte> bodySegment;
-            try { bodySegment = EncodeRequest(encoder, request, messageType); }
+            try { bodySegment = EncodeRequest(encoder, request, messageType, allowPages: true); }
             catch { ReturnEncoder(encoder); throw; }
 
             bool debugEnabled;
             try
             {
                 debugEnabled = _logger.IsEnabled(LogLevel.Debug);
-                if (debugEnabled) _logger.LogDebug($"Request {typeof(T).Name}: {bodySegment.Count} encoded bytes");
+                if (debugEnabled) _logger.LogDebug($"Request {typeof(T).Name}: {encoder.WritePages?.Length ?? bodySegment.Count} encoded bytes");
             }
             catch { ReturnEncoder(encoder); throw; }
 
-            var requestId = Interlocked.Increment(ref _requestId);
+            var requestId = NextId(ref _requestId);
             // RunContinuationsAsynchronously is the safe default for a public SDK: the receive
             // loop calls TrySetResult, and we cannot assume the awaiter's continuation (which may
             // chain into user code via subscriptions, callbacks, etc.) is trivial or lock-free.
@@ -425,7 +540,7 @@ namespace TinyUa.Client.Connection
             // deadlocks if any future feature runs non-trivial code on the completion path.
             // TinyUa targets broad reuse, so we prefer stability over microsecond-level latency
             // and stay consistent with SendEncodedBodyAsync below.
-            var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tcs = readCompletion ?? new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             try
             {
@@ -448,7 +563,7 @@ namespace TinyUa.Client.Connection
                 // Install the correlation before writing: a local server can answer before the
                 // asynchronous send operation resumes.
                 _callbacks[requestId] = tcs;
-                var messageLength = await WriteMessageAsync(bodySegment, messageType, (uint)requestId, cancellationToken)
+                var messageLength = await WriteMessageAsync(bodySegment, messageType, (uint)requestId, cancellationToken, encoder.WritePages)
                     .ConfigureAwait(false);
 
                 if (debugEnabled)
@@ -475,13 +590,13 @@ namespace TinyUa.Client.Connection
             }
             catch (TimeoutException)
             {
-                _callbacks.TryRemove(requestId, out _);
+                RetireRequest(requestId);
                 _logger.LogWarning($"Request {requestId} TIMED OUT — IsAlive={IsAlive}, pending callbacks={_callbacks.Count}");
                 throw;
             }
             catch (OperationCanceledException)
             {
-                _callbacks.TryRemove(requestId, out _);
+                RetireRequest(requestId);
                 throw;
             }
         }
@@ -518,7 +633,7 @@ namespace TinyUa.Client.Connection
             try { bodySegment = EncodeRequest(enc, request, messageType); }
             catch { ReturnEncoder(enc); throw; }
 
-            var requestId = Interlocked.Increment(ref _requestId);
+            var requestId = NextId(ref _requestId);
             var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             // WaitAsync(TimeSpan) returns false on timeout instead of throwing. Ignoring it would
@@ -544,6 +659,8 @@ namespace TinyUa.Client.Connection
                     _callbacks[requestId] = tcs;
                     registered = true;
                 }
+                else if (MessageType.Equals(messageType, MessageType.SecureMessage))
+                    RetireRequest(requestId, sentWithoutCallback: true);
 
                 await WriteMessageAsync(bodySegment, messageType, (uint)requestId).ConfigureAwait(false);
                 if (MessageType.Equals(messageType, MessageType.SecureMessage)) MarkRequestSent();
@@ -583,7 +700,7 @@ namespace TinyUa.Client.Connection
                 }
                 catch (TimeoutException)
                 {
-                    if (_callbacks.TryRemove(requestId, out _)) throw;
+                    if (RetireRequest(requestId)) throw;
                     // Receive or disconnect already owns completion. Observe that outcome,
                     // including a disconnect fault racing the response deadline.
                     await task.ConfigureAwait(false);
@@ -617,7 +734,7 @@ namespace TinyUa.Client.Connection
         {
             messageType ??= MessageType.SecureMessage;
 
-            var requestId = Interlocked.Increment(ref _requestId);
+            var requestId = NextId(ref _requestId);
             var tcs = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             if (!await _sendLock.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false))
@@ -647,7 +764,7 @@ namespace TinyUa.Client.Connection
             }
             catch (TimeoutException)
             {
-                _callbacks.TryRemove(requestId, out _);
+                RetireRequest(requestId);
                 _logger.LogWarning($"Request {requestId} TIMED OUT — IsAlive={IsAlive}, pending callbacks={_callbacks.Count}");
                 throw;
             }
@@ -753,6 +870,12 @@ namespace TinyUa.Client.Connection
                         try
                         {
                             message = _connection.ReceiveFromHeaderAndBody(header!, body);
+                            if (header!.IsSecureOpen) _openChannelId = header.ChannelId;
+                        }
+                        catch (System.Security.Cryptography.CryptographicException ex)
+                        {
+                            _logger.LogWarning(ex, "Message security validation failed.");
+                            throw new UaException(0x80130000, "Message security validation failed.");
                         }
                         catch (Exception ex)
                         {
@@ -782,10 +905,7 @@ namespace TinyUa.Client.Connection
                                 }
                                 tcs.TrySetResult(msg.Body);
                             }
-                            else if (debugEnabled)
-                            {
-                                _logger.LogDebug($"No callback found for request {msg.RequestId}");
-                            }
+                            else CheckLateResponse(msg.RequestId);
                         }
                         else if (message is AbortedMessage abort)
                         {
@@ -795,6 +915,7 @@ namespace TinyUa.Client.Connection
                                 pending.TrySetException(new UaException(abort.Status.Value,
                                     $"Request {abort.RequestId} aborted: {abort.Reason}"));
                             }
+                            else CheckLateResponse(abort.RequestId);
                         }
                         else if (message is ErrorMessage err)
                         {

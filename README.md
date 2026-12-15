@@ -11,7 +11,7 @@
   <a href="https://www.nuget.org/packages/TinyUa.Client"><img src="https://img.shields.io/nuget/v/TinyUa.Client.svg" alt="NuGet"></a>
 </p>
 
-TinyUa implements the complete OPC UA binary protocol stack from scratch — binary encoding, four security policies, message chunking, secure channels, and a high-level client with a Fluent API. The core libraries have **zero dependency on the OPC Foundation SDK**. All cryptography uses only `System.Security.Cryptography` from .NET 8.
+TinyUa implements an OPC UA TCP binary client with four security policies, message chunking, secure channels and a fluent API. The core libraries have **zero dependency on the OPC Foundation SDK**. All cryptography uses `System.Security.Cryptography` from .NET 8.
 
 ## Why TinyUa?
 
@@ -26,8 +26,8 @@ TinyUa implements the complete OPC UA binary protocol stack from scratch — bin
 
 ### Protocol (from scratch — OPC UA Part 6 binary protocol)
 
-- Binary encoding/decoding of all OPC UA built-in types
-- Message chunking with sign-then-encrypt / verify-before-decrypt pipeline
+- UA Binary encoding and decoding, including opaque decoding of reserved Variant types 26–31
+- Message chunking with signing, encryption and sequence validation
 - Secure channel lifecycle management (Open/Renew/Close)
 - Token rotation with current/next/previous `ChannelSecurityToken` tracking
 - PSHA-256 key derivation for symmetric channel keys
@@ -46,7 +46,7 @@ TinyUa implements the complete OPC UA binary protocol stack from scratch — bin
 **Certificate management:**
 - Auto-generated self-signed client certificates at runtime
 - Auto-discovery of server certificates via GetEndpoints service
-- Optional built-in server certificate validity, EKU, and chain-integrity validation
+- Server identity and trust checks at connection and channel renewal
 - DPAPI-encrypted credential persistence (WPF Explorer)
 
 ### Client
@@ -125,9 +125,11 @@ Console.WriteLine(result?.StatusCode.IsGood == true
     : $"Failed: {result?.StatusCode.GetStatusText() ?? "no result"}");
 ```
 
-Use `WriteValueCheckedAsync(nodeId, value)` when a write must return a Good node
-status. It raises `UaOperationException` on rejection or a missing result, even in
-`ErrorMode.ReturnNull`. The original `WriteValueAsync` ignores node status.
+Both `WriteValueAsync` and `WriteValueCheckedAsync` now require a Good node status.
+They raise `UaOperationException` on rejection or a missing result, even in
+`ErrorMode.ReturnNull`. Use `WriteAsync` to inspect the per-node results yourself.
+For an array index range, pass an array matching the range even for a single element.
+When stopping a paged browse early, call `await client.ReleaseContinuationPointAsync(point)`.
 
 ```csharp
 using TinyUa.Client;
@@ -329,9 +331,44 @@ automatically**: losing its response does not prove the server rejected the writ
 monitored-item IDs are stable client handles and remain usable with `DeleteMonitoredItemsAsync`
 after subscription rebuilding.
 
-Endpoint selection requires an exact security-policy and security-mode match. To pin a server
-certificate, set `Security.ServerCertificateValidator`; the callback runs even when
-`AutoAcceptServerCertificate` is true. If discovery is disabled, provide `ServerCertificatePath`.
+On a new session the client attempts TransferSubscriptions for eligible identities and
+rebuilds rejected subscriptions. Anonymous transfers require a signed channel. Republish
+continues to BadMessageNotAvailable with cancellation support.
+
+### Server trust and migration
+
+The client requires server trust even if an older configuration sets
+`AutoAcceptServerCertificate = true`. Use platform trust, `TrustedCertificatePaths`
+(DER or PEM leaf and CA files), or an explicit `ServerCertificateValidator` decision.
+The callback must approve the certificate whenever configured. Use `IssuerCertificatePaths`
+for intermediate CA certificates. Certificate files are reloaded on renewal.
+With discovery disabled, `ServerCertificatePath` pins the server certificate.
+The certificate must match the application URI and the host used to connect.
+Administrator exceptions for host names and CA revocation are logged. Revocation
+checking defaults to enabled and depends on the platform's PKI facilities.
+
+Explicit certificate, security policy and user identity rejections stop connection
+attempts, including session reactivation. After correcting trust or credentials,
+start a new connection. Transient network failures still use the reconnect policy.
+
+### Local KEPware security checks
+
+Run `dotnet run --project TinyUa.Benchmarks -c Release -- kepsecure opc.tcp://127.0.0.1:49320`.
+Set `TINYUA_CLIENT_CERT` to a client PFX already trusted by KEPware and
+`TINYUA_SERVER_CERT` to a local copy of the server's public DER obtained from its administrator.
+For a password-protected PFX, set `TINYUA_CLIENT_CERT_PASSWORD`.
+If the certificate only covers the machine name, set `TINYUA_SERVER_DNS` to that name.
+The test checks both this name and the exact certificate while connecting through
+a loopback proxy. The proxy closes only its own sockets and adds a two-second stall
+to one recovery cycle. The checks read and monitor ServerStatus.CurrentTime.
+
+To include password login, set both `TINYUA_TEST_USERNAME` and `TINYUA_TEST_PASSWORD`
+for a test account. Without credentials the command reports this case as skipped.
+The command checks that unsupported policies are rejected without falling back to None.
+
+Expanded NodeId text uses `svr=` and `svu=`. Legacy `srv=` input is accepted.
+Resolve a server URI with `node.ResolveServerUri(serverArray)` before binary encoding.
+Timestamps in the last UTC second of year 9999 use the UA upper sentinel.
 
 ## Project Structure
 
@@ -385,10 +422,8 @@ var options = new UaClientOptions
         Policy = "Basic256Sha256",                  // None, Basic256Sha256, Aes128Sha256RsaOaep, Aes256Sha256RsaPss
         Mode = MessageSecurityMode.SignAndEncrypt,  // None, Sign, SignAndEncrypt
         AutoDiscoverServerCertificate = true,       // auto-discover via GetEndpoints
-        // false validates dates, EKU and chain integrity. Unknown self-signed roots are still
-        // allowed and CRL revocation is not checked, so deploy an external trust/pinning policy
-        // when your environment requires strict server identity verification.
-        AutoAcceptServerCertificate = false,
+        TrustedCertificatePaths = new[] { @"D:\Certs\server.der" },
+        CheckCertificateRevocation = true,
         UserIdentity = new UserIdentityOptions
         {
             Type = UserTokenType.UserName,
